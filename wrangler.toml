@@ -1,12 +1,17 @@
+# Local development configuration for Wrangler (`wrangler pages dev dist` & local D1).
+#
+# IMPORTANT: `pages_build_output_dir` is intentionally omitted here so that
+# Cloudflare Pages Git deployments use the D1 database binding ("DB") and
+# environment variables configured in the Cloudflare Dashboard instead of
+# overriding them with the local placeholder UUID below.
+#
+# If you prefer managing production bindings in Git via wrangler.toml instead
+# of the Cloudflare Dashboard, replace `database_id` with your real D1 UUID
+# and add `pages_build_output_dir = "dist"`.
+
 name = "ping-website"
 compatibility_date = "2026-01-01"
-pages_build_output_dir = "dist"
 
-# Cloudflare D1 database binding for persisting ISP & peering measurements.
-# Create your production database with:
-#   npx wrangler d1 create ping-website-db
-# Then replace database_id below with the UUID returned by Wrangler, and run:
-#   npx wrangler d1 migrations apply ping-website-db --remote
 [[d1_databases]]
 binding = "DB"
 database_name = "ping-website-db"

@@ -22,18 +22,19 @@ This builds the Vite app and starts `wrangler pages dev` with a local Miniflare 
 
 ## Deploying to Cloudflare Pages + D1
 
-1. **Create a Cloudflare D1 database:**
-   ```bash
-   npx wrangler d1 create ping-website-db
-   ```
-2. **Update `wrangler.toml`:** Replace `local-dev-placeholder` in `database_id` with the UUID returned by Wrangler.
-3. **Apply the database migration to production:**
+### Option A — Cloudflare Dashboard (Recommended, works out of the box)
+1. Connect **`anthonygea/ping-website`** in **Workers & Pages → Create → Pages → Connect to Git** (Build command: `npm run build`, Build output directory: `dist`).
+2. Create a D1 database in **Storage & Databases → D1 SQL Database** (e.g., `ping-website-db`).
+3. In your Pages project, go to **Settings → Bindings → Add → D1 database**, set **Variable name** to `DB`, and select your database.
+4. Redeploy. The database schema initializes automatically on the first request (see `functions/_lib/db.ts` and `migrations/0001_init.sql`).
+
+> Note: `wrangler.toml` intentionally omits `pages_build_output_dir` so Cloudflare Pages uses your Dashboard bindings instead of the local development placeholder UUID.
+
+### Option B — Wrangler CLI (Config-as-code)
+1. Create your database: `npx wrangler d1 create ping-website-db`
+2. In `wrangler.toml`, replace `local-dev-placeholder` with your real `database_id` UUID and add `pages_build_output_dir = "dist"`.
+3. Apply migrations & deploy:
    ```bash
    npm run db:migrate:remote
+   npm run deploy
    ```
-4. **Deploy to Cloudflare Pages** (either via GitHub integration in the Cloudflare Dashboard or CLI):
-   - **GitHub integration:** Connect `anthonygea/ping-website` in Cloudflare Pages, set Build Command to `npm run build` and Build Output Directory to `dist`, and bind your D1 database as variable name `DB` in **Settings → Functions → D1 database bindings** (optional: add an `IP_HASH_SALT` secret environment variable).
-   - **Direct CLI deploy:**
-     ```bash
-     npm run deploy
-     ```
