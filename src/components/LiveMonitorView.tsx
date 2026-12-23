@@ -90,6 +90,9 @@ export function LiveMonitorView({
   const cfBaseline = allProbes.find((p) => p.targetId === 'cf-1111');
   const googleBaseline = allProbes.find((p) => p.targetId === 'google-8888');
   const activeBaselineMs = isRunning ? progress.localBaselineMs : latestResult?.localBaselineMs ?? null;
+  const activeClosestName = isRunning ? progress.closestTargetName : latestResult?.closestTargetName ?? null;
+  const activeL4Ms = isRunning ? progress.l4MinRttMs : latestResult?.l4MinRttMs ?? null;
+  const activeEdgeColo = isRunning ? progress.edgeColo : latestResult?.edgeColo ?? context?.cfColo ?? null;
   const activeConnType = isRunning ? progress.connectionType : latestResult?.connectionType ?? null;
 
   const activeRpm = isRunning ? progress.rpm : latestResult?.rpm ?? null;
@@ -261,16 +264,22 @@ export function LiveMonitorView({
           {/* Local Service Wired/Wireless Classification Breakdown */}
           <div className="baseline-grid">
             <div className="baseline-cell">
-              <div className="baseline-cell-label">Cloudflare 1.1.1.1</div>
+              <div className="baseline-cell-label">
+                Nearest Edge L4 TCP {activeEdgeColo ? `(${activeEdgeColo})` : ''} / 1.1.1.1
+              </div>
               <div className="baseline-cell-value mono">
-                {cfBaseline?.minMs !== null && cfBaseline?.minMs !== undefined
-                  ? `${cfBaseline.minMs} ms`
-                  : '--'}
+                {activeL4Ms !== null
+                  ? `${activeL4Ms} ms`
+                  : cfBaseline?.minMs !== null && cfBaseline?.minMs !== undefined
+                    ? `${cfBaseline.minMs} ms`
+                    : '--'}
               </div>
               <div className="baseline-cell-note mono">
-                {cfBaseline?.medianMs !== null && cfBaseline?.medianMs !== undefined
-                  ? `med ${cfBaseline.medianMs} ms · jitter ${cfBaseline.jitterMs ?? 0} ms`
-                  : 'Warm HTTP/2 RTT'}
+                {activeL4Ms !== null
+                  ? `Kernel L4 min_rtt · 1.1.1.1 HTTP: ${cfBaseline?.minMs ?? '--'} ms`
+                  : cfBaseline?.medianMs !== null && cfBaseline?.medianMs !== undefined
+                    ? `med ${cfBaseline.medianMs} ms · jitter ${cfBaseline.jitterMs ?? 0} ms`
+                    : 'Kernel L4 TCP + warm HTTP/2'}
               </div>
             </div>
 
@@ -289,7 +298,7 @@ export function LiveMonitorView({
             </div>
 
             <div className="baseline-cell">
-              <div className="baseline-cell-label">Split Classification Rule</div>
+              <div className="baseline-cell-label">Split Classification (Closest Site)</div>
               <div className="baseline-cell-value" style={{ fontSize: 15 }}>
                 {activeConnType ? (
                   <span className={`badge ${activeConnType === 'wired' ? 'badge-wired' : 'badge-wireless'}`}>
@@ -300,8 +309,9 @@ export function LiveMonitorView({
                 )}
               </div>
               <div className="baseline-cell-note mono">
-                Best local: {activeBaselineMs !== null ? `${activeBaselineMs} ms` : '--'} (threshold &lt;{' '}
-                {WIRED_THRESHOLD_MS} ms)
+                {activeBaselineMs !== null
+                  ? `${activeClosestName ?? 'Closest'}: ${activeBaselineMs} ms (< ${WIRED_THRESHOLD_MS} ms)`
+                  : `Uses lowest RTT to closest local site (< ${WIRED_THRESHOLD_MS} ms)`}
               </div>
             </div>
           </div>

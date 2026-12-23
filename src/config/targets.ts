@@ -19,8 +19,8 @@ export const PEERING_TARGETS: PeeringTarget[] = [
     regionLabel: 'Nearest IXP / PoP',
     category: 'baseline',
     url: 'https://1.1.1.1/cdn-cgi/trace',
-    cors: false,
-    capacityNote: 'Anycast 100G+ Tier-1 edge, tiny trace response',
+    cors: true,
+    capacityNote: 'Anycast 100G+ Tier-1 edge, tiny trace response (CORS-enabled)',
     expectedMs: { EU: 5, NA: 6, AP: 8, OTHER: 15 },
   },
   {

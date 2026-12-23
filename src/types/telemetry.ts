@@ -227,6 +227,9 @@ export interface LiveRunProgress {
   completedSteps: number;
   totalSteps: number;
   localBaselineMs: number | null;
+  closestTargetName: string | null;
+  l4MinRttMs: number | null;
+  edgeColo: string | null;
   connectionType: ConnectionType | null;
   probes: ProbeResult[];
   downloadMbps: number | null;

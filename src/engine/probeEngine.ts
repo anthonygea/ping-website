@@ -23,6 +23,9 @@ export interface ProbeEngineOptions {
 
 export interface CompletedMeasurement {
   localBaselineMs: number;
+  closestTargetName: string;
+  l4MinRttMs: number | null;
+  edgeColo: string | null;
   connectionType: ConnectionType;
   ping1111Ms: number | null;
   ping8888Ms: number | null;
@@ -108,6 +111,161 @@ function buildProbeUrl(target: PeeringTarget): string {
   return `${target.url}${sep}${param}=${token}`;
 }
 
+/**
+ * Extracts wire-level HTTP RTT (responseStart - requestStart) from the browser's
+ * native PerformanceResourceTiming entry when exposed (same-origin or Timing-Allow-Origin: *).
+ * Eliminates JS event-loop and Renderer<->Network IPC inflation (+3 to +5 ms).
+ */
+function getResourceTimingRtt(fullUrl: string): number | null {
+  try {
+    const entries = performance.getEntriesByName(fullUrl, 'resource');
+    if (entries.length === 0) return null;
+    const entry = entries[entries.length - 1] as PerformanceResourceTiming;
+    if (entry.requestStart > 0 && entry.responseStart > entry.requestStart) {
+      const wireMs = entry.responseStart - entry.requestStart;
+      if (wireMs > 0.1 && wireMs < 10000) {
+        return round2(wireMs);
+      }
+    }
+  } catch {
+    // Ignore unsupported Performance API environments
+  }
+  return null;
+}
+
+/**
+ * Parses Cloudflare's Layer-4 kernel TCP/QUIC RTT from the `server-timing` header
+ * (e.g. `cfL4;desc="?proto=TCP&rtt=3240&min_rtt=3010&..."` -> microseconds -> ms).
+ * Matches terminal ICMP `ping` closely because it has zero browser/HTTP overhead.
+ */
+function parseCfL4RttMs(serverTimingHeader: string | null): { minRttMs: number | null; rttMs: number | null } {
+  if (!serverTimingHeader) return { minRttMs: null, rttMs: null };
+  const minMatch = serverTimingHeader.match(/min_rtt=(\d+)/);
+  const rttMatch = serverTimingHeader.match(/[?&]rtt=(\d+)/);
+
+  const parseUs = (m: RegExpMatchArray | null): number | null => {
+    if (!m) return null;
+    const us = Number(m[1]);
+    if (!Number.isFinite(us) || us < 200 || us > 5_000_000) return null;
+    return round2(us / 1000);
+  };
+
+  return {
+    minRttMs: parseUs(minMatch),
+    rttMs: parseUs(rttMatch),
+  };
+}
+
+function isLocalhostOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+interface NearestEdgeBaseline {
+  l4MinRttMs: number | null;
+  wireMinRttMs: number | null;
+  edgeColo: string | null;
+  samples: number[];
+}
+
+/**
+ * Probes the user's nearest Cloudflare Anycast PoP using:
+ * 1) Layer-4 kernel TCP/QUIC `min_rtt` exposed via `server-timing: cfL4`
+ *    on `speed.cloudflare.com/__down?bytes=0` (matches terminal `ping 1.1.1.1` closely).
+ * 2) Same-origin `/api/speed/ping` (204 No Content, Timing-Allow-Origin) when deployed
+ *    on Cloudflare Pages (skipped on localhost to avoid loopback 0.3 ms skew).
+ */
+async function probeNearestEdgeL4(signal?: AbortSignal): Promise<NearestEdgeBaseline> {
+  const l4Samples: number[] = [];
+  const wireSamples: number[] = [];
+  let edgeColo: string | null = null;
+
+  // 1. Cloudflare Speed Edge (Anycast nearest PoP, Timing-Allow-Origin: *, cfL4 kernel RTT)
+  const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  for (let i = 0; i < 6; i++) {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 3000);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const url = `https://speed.cloudflare.com/__down?bytes=0&measId=base_${nonce}_${i}`;
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      await res.arrayBuffer().catch(() => {});
+
+      const colo = res.headers.get('cf-meta-colo') ?? res.headers.get('colo');
+      if (colo && colo.trim()) edgeColo = colo.trim().toUpperCase();
+
+      const { minRttMs, rttMs } = parseCfL4RttMs(res.headers.get('server-timing'));
+      if (minRttMs !== null) {
+        l4Samples.push(minRttMs);
+      } else if (rttMs !== null) {
+        l4Samples.push(rttMs);
+      }
+
+      // Skip first warm-up sample for wire HTTP timing
+      if (i >= 1) {
+        const wireMs = getResourceTimingRtt(url);
+        if (wireMs !== null) wireSamples.push(wireMs);
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    } finally {
+      window.clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (i < 5) await sleep(65, signal);
+  }
+
+  // 2. Same-origin Cloudflare Pages Edge (/api/speed/ping -> 204 No Content, exact ResourceTiming)
+  // Skipped on localhost/127.0.0.1 so local dev loopback never fakes a < 5 ms wired score.
+  if (!isLocalhostOrigin()) {
+    for (let i = 0; i < 6; i++) {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 2500);
+      const onAbort = () => controller.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      const url = `${window.location.origin}/api/speed/ping?_t=base_${nonce}_${i}`;
+      try {
+        await fetch(url, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (i >= 1) {
+          const wireMs = getResourceTimingRtt(url);
+          if (wireMs !== null) wireSamples.push(wireMs);
+        }
+      } catch (err) {
+        if (signal?.aborted) throw err;
+      } finally {
+        window.clearTimeout(timeoutId);
+        signal?.removeEventListener('abort', onAbort);
+      }
+
+      if (i < 5) await sleep(60, signal);
+    }
+  }
+
+  const l4MinRttMs = l4Samples.length > 0 ? round2(Math.min(...l4Samples)) : null;
+  const wireMinRttMs = wireSamples.length > 0 ? round2(Math.min(...wireSamples)) : null;
+
+  return {
+    l4MinRttMs,
+    wireMinRttMs,
+    edgeColo,
+    samples: l4Samples.length > 0 ? l4Samples : wireSamples,
+  };
+}
+
 async function singleFetchRtt(
   target: PeeringTarget,
   timeoutMs: number,
@@ -118,9 +276,10 @@ async function singleFetchRtt(
   const onOuterAbort = () => controller.abort();
   outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
 
+  const fullUrl = buildProbeUrl(target);
   const start = performance.now();
   try {
-    const response = await fetch(buildProbeUrl(target), {
+    const response = await fetch(fullUrl, {
       method: 'GET',
       mode: target.cors ? 'cors' : 'no-cors',
       cache: 'no-store',
@@ -128,13 +287,15 @@ async function singleFetchRtt(
       referrerPolicy: 'no-referrer',
       signal: controller.signal,
     });
-    const elapsed = performance.now() - start;
+    const fetchElapsed = performance.now() - start;
     try {
       await response.body?.cancel();
     } catch {
       // Opaque responses have null body; ignore
     }
-    return round2(elapsed);
+    // Prefer wire-level PerformanceResourceTiming when exposed (removes browser IPC/JS overhead)
+    const wireMs = getResourceTimingRtt(fullUrl);
+    return round2(wireMs !== null ? Math.min(wireMs, fetchElapsed) : fetchElapsed);
   } catch (err) {
     if (outerSignal?.aborted) {
       throw err;
@@ -170,13 +331,14 @@ async function rawUrlRtt(
       referrerPolicy: 'no-referrer',
       signal: controller.signal,
     });
-    const elapsed = performance.now() - start;
+    const fetchElapsed = performance.now() - start;
     try {
       await res.body?.cancel();
     } catch {
       // Ignore
     }
-    return round2(elapsed);
+    const wireMs = getResourceTimingRtt(fullUrl);
+    return round2(wireMs !== null ? Math.min(wireMs, fetchElapsed) : fetchElapsed);
   } catch (err) {
     if (outerSignal?.aborted) throw err;
     return null;
@@ -800,14 +962,17 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
     (t) => t.category !== 'baseline' && (!targetIds || targetIds.includes(t.id))
   );
 
-  // +3 steps when speed & responsiveness under load are enabled (download, upload, RPM under load)
+  // +1 step for Nearest Edge L4 TCP kernel RTT baseline, +3 when speed & RPM are enabled
   const totalSteps =
-    baselineTargets.length + peeringTargets.length + (includeSpeedTest ? 3 : 0);
+    1 + baselineTargets.length + peeringTargets.length + (includeSpeedTest ? 3 : 0);
 
   const collectedProbes: ProbeResult[] = [];
   let completedSteps = 0;
 
   let localBaselineMs: number | null = null;
+  let closestTargetName: string | null = null;
+  let l4MinRttMs: number | null = null;
+  let edgeColo: string | null = null;
   let connectionType: ConnectionType | null = null;
   let downloadMbps: number | null = null;
   let uploadMbps: number | null = null;
@@ -825,6 +990,9 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
       completedSteps,
       totalSteps,
       localBaselineMs,
+      closestTargetName,
+      l4MinRttMs,
+      edgeColo,
       connectionType,
       probes: [...collectedProbes],
       downloadMbps,
@@ -838,7 +1006,14 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
     });
   };
 
-  // Phase 1: Local Anycast Baseline (1.1.1.1 & 8.8.8.8 -> < 5 ms Wired check)
+  // Phase 1a: Nearest Cloudflare Anycast PoP Layer-4 TCP/QUIC min_rtt (no browser/HTTP inflation)
+  emit('baseline', `Measuring L4 TCP RTT to nearest Anycast edge (< ${WIRED_THRESHOLD_MS} ms wired check)...`);
+  const edgeBase = await probeNearestEdgeL4(signal);
+  l4MinRttMs = edgeBase.l4MinRttMs;
+  edgeColo = edgeBase.edgeColo;
+  completedSteps++;
+
+  // Phase 1b: Local Anycast Baseline (1.1.1.1 & 8.8.8.8)
   for (const target of baselineTargets) {
     emit('baseline', `Checking local service ${target.name} (< ${WIRED_THRESHOLD_MS} ms wired test)...`);
     const res = await probeTarget(
@@ -853,18 +1028,69 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
 
   const cfProbe = collectedProbes.find((p) => p.targetId === 'cf-1111');
   const googleProbe = collectedProbes.find((p) => p.targetId === 'google-8888');
-  const ping1111Ms = cfProbe?.minMs ?? null;
+  const raw1111Ms = cfProbe?.minMs ?? null;
   const ping8888Ms = googleProbe?.minMs ?? null;
+  // Prefer L4 kernel TCP min_rtt when lower (eliminates +3 to +5 ms browser JS/IPC overhead)
+  const ping1111Ms =
+    l4MinRttMs !== null && raw1111Ms !== null
+      ? round2(Math.min(l4MinRttMs, raw1111Ms))
+      : l4MinRttMs ?? raw1111Ms;
 
-  const validBaselines = [ping1111Ms, ping8888Ms].filter((v): v is number => v !== null && v > 0);
-  localBaselineMs = validBaselines.length > 0 ? round2(Math.min(...validBaselines)) : 99.9;
-  connectionType = localBaselineMs < WIRED_THRESHOLD_MS ? 'wired' : 'wireless';
+  const evaluateClosestBaseline = () => {
+    const candidates: Array<{ name: string; ms: number }> = [];
+    if (l4MinRttMs !== null && l4MinRttMs > 0) {
+      candidates.push({
+        name: edgeColo ? `Cloudflare Edge ${edgeColo} (L4 TCP)` : 'Cloudflare Edge (L4 TCP)',
+        ms: l4MinRttMs,
+      });
+    }
+    if (edgeBase.wireMinRttMs !== null && edgeBase.wireMinRttMs > 0) {
+      candidates.push({
+        name: edgeColo ? `Nearest Edge ${edgeColo} (Wire HTTP)` : 'Nearest Edge (Wire HTTP)',
+        ms: edgeBase.wireMinRttMs,
+      });
+    }
+    if (raw1111Ms !== null && raw1111Ms > 0) {
+      candidates.push({ name: 'Cloudflare 1.1.1.1', ms: raw1111Ms });
+    }
+    if (ping8888Ms !== null && ping8888Ms > 0) {
+      candidates.push({ name: 'Google 8.8.8.8', ms: ping8888Ms });
+    }
+
+    // Also include the closest local/Anycast/same-country peering endpoints probed in Phase 2
+    const userCC = (clientCountryCode || '').toUpperCase();
+    for (const p of collectedProbes) {
+      if (p.category === 'baseline' || p.status === 'failed' || p.minMs === null || p.minMs <= 0) {
+        continue;
+      }
+      const isLocalOrSameCountry =
+        p.countryCode === 'CDN' ||
+        p.countryCode === 'APP' ||
+        p.countryCode === 'ANY' ||
+        (userCC.length === 2 && p.countryCode.toUpperCase() === userCC);
+      if (isLocalOrSameCountry) {
+        candidates.push({ name: p.targetName, ms: p.minMs });
+      }
+    }
+
+    if (candidates.length === 0) {
+      localBaselineMs = 99.9;
+      closestTargetName = 'No local endpoint responded';
+    } else {
+      candidates.sort((a, b) => a.ms - b.ms);
+      localBaselineMs = round2(candidates[0].ms);
+      closestTargetName = candidates[0].name;
+    }
+    connectionType = localBaselineMs < WIRED_THRESHOLD_MS ? 'wired' : 'wireless';
+  };
+
+  evaluateClosestBaseline();
 
   emit(
     'peering',
     connectionType === 'wired'
-      ? `Classified as Wired (${localBaselineMs} ms < ${WIRED_THRESHOLD_MS} ms)`
-      : `Classified as Wireless / Non-Wired (${localBaselineMs} ms ≥ ${WIRED_THRESHOLD_MS} ms)`
+      ? `Classified as Wired via ${closestTargetName} (${localBaselineMs} ms < ${WIRED_THRESHOLD_MS} ms)`
+      : `Classified as Wireless / Non-Wired via ${closestTargetName} (${localBaselineMs} ms ≥ ${WIRED_THRESHOLD_MS} ms)`
   );
 
   // Phase 2: Multi-Country & Content Peering Matrix (polite concurrency = 2)
@@ -890,6 +1116,9 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
     if (appleProbe?.medianMs !== null && appleProbe?.medianMs !== undefined) {
       appleRttMs = appleProbe.medianMs;
     }
+
+    // Re-check closest local/same-country endpoint as targets complete
+    evaluateClosestBaseline();
 
     emit('peering', `Completed ${batch.map((b) => b.name).join(', ')}`);
 
@@ -943,19 +1172,26 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
       ? round2(collectedProbes.reduce((sum, p) => sum + p.lossPct, 0) / collectedProbes.length)
       : 0;
 
+  const finalBaselineMs = localBaselineMs ?? 99.9;
+  const finalConnType: ConnectionType = connectionType ?? 'wireless';
+  const finalClosestName = closestTargetName ?? 'Local Baseline';
+
   const { score, grade, insights } = scorePeeringQuality(
     collectedProbes,
     clientCountryCode,
     rpm,
     loadedRttMedianMs,
-    localBaselineMs
+    finalBaselineMs
   );
 
   emit('complete', 'Measurement complete.');
 
   return {
-    localBaselineMs,
-    connectionType,
+    localBaselineMs: finalBaselineMs,
+    closestTargetName: finalClosestName,
+    l4MinRttMs,
+    edgeColo,
+    connectionType: finalConnType,
     ping1111Ms,
     ping8888Ms,
     avgPeeringMs,
