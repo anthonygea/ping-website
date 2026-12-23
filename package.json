@@ -1,0 +1,32 @@
+{
+  "name": "ping-website",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:cf": "npm run build && wrangler pages dev dist --d1=DB=local-dev-placeholder",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc -b && tsc -p functions/tsconfig.json",
+    "db:migrate:local": "wrangler d1 migrations apply ping-website-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply ping-website-db --remote",
+    "deploy": "npm run build && wrangler pages deploy dist",
+    "lint": "oxlint",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "oxlint": "^1.98.0",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5",
+    "wrangler": "^4.177.0"
+  }
+}

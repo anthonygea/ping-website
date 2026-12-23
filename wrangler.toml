@@ -1,0 +1,14 @@
+name = "ping-website"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+# Cloudflare D1 database binding for persisting ISP & peering measurements.
+# Create your production database with:
+#   npx wrangler d1 create ping-website-db
+# Then replace database_id below with the UUID returned by Wrangler, and run:
+#   npx wrangler d1 migrations apply ping-website-db --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "ping-website-db"
+database_id = "local-dev-placeholder"
+migrations_dir = "migrations"
