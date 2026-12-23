@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { PEERING_TARGETS, WIRED_THRESHOLD_MS } from '../config/targets';
+import { PEERING_TARGETS, TARGET_PRESETS, WIRED_THRESHOLD_MS } from '../config/targets';
 import type { CompletedMeasurement } from '../engine/probeEngine';
 import { MAX_AUTO_RUNS_PER_24H, formatCountdown } from '../engine/scheduler';
 import type {
   ClientNetworkContext,
   LiveRunProgress,
   ProbeResult,
+  RpmRating,
   SchedulerConfig,
 } from '../types/telemetry';
 
@@ -17,6 +18,7 @@ interface LiveMonitorViewProps {
   lastSavedStatus: { savedTo: 'd1' | 'local'; warning?: string } | null;
   selectedTargetIds: string[];
   onToggleTarget: (id: string) => void;
+  onApplyPreset: (ids: string[]) => void;
   includeSpeedManual: boolean;
   onToggleIncludeSpeedManual: (value: boolean) => void;
   onRunNow: () => void;
@@ -44,6 +46,12 @@ function getGradeBadgeClass(grade: string): string {
   return 'badge-bad';
 }
 
+function getRpmBadgeClass(rating: RpmRating | null): string {
+  if (rating === 'High') return 'badge-good';
+  if (rating === 'Medium') return 'badge-warn';
+  return 'badge-bad';
+}
+
 export function LiveMonitorView({
   context,
   isRunning,
@@ -52,6 +60,7 @@ export function LiveMonitorView({
   lastSavedStatus,
   selectedTargetIds,
   onToggleTarget,
+  onApplyPreset,
   includeSpeedManual,
   onToggleIncludeSpeedManual,
   onRunNow,
@@ -64,16 +73,30 @@ export function LiveMonitorView({
   wakeLockActive,
 }: LiveMonitorViewProps) {
   const [showTargetPicker, setShowTargetPicker] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'content' | 'europe' | 'global'>('all');
 
-  const probesToDisplay: ProbeResult[] =
+  const allProbes: ProbeResult[] =
     isRunning && progress.probes.length > 0
       ? progress.probes
       : latestResult?.probes ?? [];
 
-  const cfBaseline = probesToDisplay.find((p) => p.targetId === 'cf-1111');
-  const googleBaseline = probesToDisplay.find((p) => p.targetId === 'google-8888');
+  const probesToDisplay = allProbes.filter((p) => {
+    if (categoryFilter === 'all') return true;
+    if (categoryFilter === 'content') return p.category === 'content';
+    if (categoryFilter === 'europe') return p.category === 'europe' || p.category === 'baseline';
+    return p.category === 'cdn' || p.category === 'americas' || p.category === 'apac';
+  });
+
+  const cfBaseline = allProbes.find((p) => p.targetId === 'cf-1111');
+  const googleBaseline = allProbes.find((p) => p.targetId === 'google-8888');
   const activeBaselineMs = isRunning ? progress.localBaselineMs : latestResult?.localBaselineMs ?? null;
   const activeConnType = isRunning ? progress.connectionType : latestResult?.connectionType ?? null;
+
+  const activeRpm = isRunning ? progress.rpm : latestResult?.rpm ?? null;
+  const activeRpmRating = isRunning ? progress.rpmRating : latestResult?.rpmRating ?? null;
+  const activeLoadedMed = isRunning ? progress.loadedRttMedianMs : latestResult?.loadedRttMedianMs ?? null;
+  const activeLoadedP95 = isRunning ? progress.loadedRttP95Ms : latestResult?.loadedRttP95Ms ?? null;
+  const activeAppleRtt = isRunning ? progress.appleRttMs : latestResult?.appleRttMs ?? null;
 
   const progressPct =
     progress.totalSteps > 0
@@ -83,7 +106,7 @@ export function LiveMonitorView({
   const peeringTargetsOnly = PEERING_TARGETS.filter((t) => t.category !== 'baseline');
   const maxDisplayedMs = Math.max(
     100,
-    ...probesToDisplay.map((p) => p.p95Ms ?? p.medianMs ?? 0)
+    ...allProbes.map((p) => p.p95Ms ?? p.medianMs ?? 0)
   );
 
   return (
@@ -107,9 +130,9 @@ export function LiveMonitorView({
         <div className="panel">
           <div className="panel-header">
             <div>
-              <h2 className="panel-title">Browser Peering &amp; Speed Probe</h2>
+              <h2 className="panel-title">Browser Peering, Speed &amp; RPM Probe</h2>
               <p className="panel-subtitle">
-                Tests directly from your browser to {selectedTargetIds.length} high-capacity regional providers + 1.1.1.1 &amp; 8.8.8.8 baseline.
+                Tests directly from your browser to {selectedTargetIds.length} high-capacity providers &amp; content networks + Apple-style responsiveness under load.
               </p>
             </div>
             {lastSavedStatus ? (
@@ -136,7 +159,7 @@ export function LiveMonitorView({
                 className="btn btn-primary"
                 onClick={onRunNow}
               >
-                Run Peering &amp; Speed Test
+                Run Full Peering &amp; RPM Test
               </button>
             )}
 
@@ -148,7 +171,7 @@ export function LiveMonitorView({
                 disabled={isRunning}
                 onChange={(e) => onToggleIncludeSpeedManual(e.target.checked)}
               />
-              Include download &amp; upload speed
+              Include speed &amp; RPM under load
             </label>
 
             <button
@@ -157,14 +180,50 @@ export function LiveMonitorView({
               className="btn btn-secondary btn-sm"
               onClick={() => setShowTargetPicker((v) => !v)}
             >
-              {showTargetPicker ? 'Hide Targets' : `Select Targets (${selectedTargetIds.length})`}
+              {showTargetPicker ? 'Hide Targets' : `Targets (${selectedTargetIds.length})`}
             </button>
           </div>
 
           {showTargetPicker ? (
             <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border-hairline)' }}>
-              <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginBottom: 8 }}>
-                Toggle regional peering providers (1.1.1.1 &amp; 8.8.8.8 baseline always run first):
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                  Quick presets (1.1.1.1 &amp; 8.8.8.8 baseline always run first):
+                </span>
+                <div className="cadence-pills">
+                  <button
+                    type="button"
+                    className="cadence-pill"
+                    disabled={isRunning}
+                    onClick={() => onApplyPreset(TARGET_PRESETS.all)}
+                  >
+                    All ({TARGET_PRESETS.all.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="cadence-pill"
+                    disabled={isRunning}
+                    onClick={() => onApplyPreset(TARGET_PRESETS.core)}
+                  >
+                    Core ({TARGET_PRESETS.core.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="cadence-pill"
+                    disabled={isRunning}
+                    onClick={() => onApplyPreset(TARGET_PRESETS.content)}
+                  >
+                    Apps &amp; Apple ({TARGET_PRESETS.content.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="cadence-pill"
+                    disabled={isRunning}
+                    onClick={() => onApplyPreset(TARGET_PRESETS.europe)}
+                  >
+                    Europe &amp; UK ({TARGET_PRESETS.europe.length})
+                  </button>
+                </div>
               </div>
               <div className="target-chips">
                 {peeringTargetsOnly.map((t) => {
@@ -254,7 +313,7 @@ export function LiveMonitorView({
             <div>
               <h2 className="panel-title">Polite Daily Auto-Monitor</h2>
               <p className="panel-subtitle">
-                Runs automatically while this tab stays open, using low cadence &amp; randomized jitter to avoid bans.
+                Tracks download, upload, RPM &amp; peering across the day while avoiding target bans.
               </p>
             </div>
             <span className={`badge ${schedulerConfig.enabled ? 'badge-good' : 'badge-neutral'}`}>
@@ -308,7 +367,7 @@ export function LiveMonitorView({
                     onUpdateScheduler({ ...schedulerConfig, includeSpeedTest: e.target.checked })
                   }
                 />
-                Light speed check (2 MB cap)
+                Include light speed &amp; RPM
               </label>
               <label className="checkbox-inline">
                 <input
@@ -336,8 +395,8 @@ export function LiveMonitorView({
         </div>
       </section>
 
-      {/* Headline KPI Strip */}
-      <section className="kpi-strip" aria-label="Latest measurement summary">
+      {/* 5-Card Headline KPI Strip including Apple-Style Responsiveness Under Load (RPM) */}
+      <section className="kpi-strip kpi-strip-5" aria-label="Latest measurement summary">
         <div className="kpi-card">
           <div className="kpi-label">Peering Quality</div>
           <div className="kpi-value-row">
@@ -347,34 +406,54 @@ export function LiveMonitorView({
             <span className="kpi-unit">/ 100</span>
             {latestResult ? (
               <span className={`badge ${getGradeBadgeClass(latestResult.peeringGrade)}`}>
-                Grade {latestResult.peeringGrade}
+                {latestResult.peeringGrade}
               </span>
             ) : null}
           </div>
           <div className="kpi-sub">
             {latestResult
-              ? `Packet/probe loss: ${latestResult.packetLossPct}%`
-              : 'Across surveyed EU, US & APAC networks'}
+              ? `Loss: ${latestResult.packetLossPct}% · ${latestResult.probes.filter((p) => p.status !== 'failed').length}/${latestResult.probes.length} OK`
+              : 'Multi-provider & content peering'}
           </div>
         </div>
 
         <div className="kpi-card">
-          <div className="kpi-label">Peering Latency &amp; Jitter (Gigue)</div>
+          <div className="kpi-label">Responsiveness (Apple RPM)</div>
           <div className="kpi-value-row">
             <span className="kpi-value mono">
-              {latestResult?.avgPeeringMs !== null && latestResult?.avgPeeringMs !== undefined
-                ? latestResult.avgPeeringMs
-                : '--'}
+              {activeRpm !== null ? activeRpm : '--'}
             </span>
-            <span className="kpi-unit">ms avg</span>
+            <span className="kpi-unit">RPM</span>
+            {activeRpmRating ? (
+              <span className={`badge ${getRpmBadgeClass(activeRpmRating)}`}>
+                {activeRpmRating}
+              </span>
+            ) : null}
           </div>
           <div className="kpi-sub mono">
-            Jitter (gigue): {latestResult?.avgJitterMs ?? '--'} ms · Median: {latestResult?.medianPeeringMs ?? '--'} ms
+            {activeLoadedMed !== null
+              ? `Loaded ${activeLoadedMed} / p95 ${activeLoadedP95 ?? '--'} ms`
+              : 'Under working load (≥1000 High)'}
           </div>
         </div>
 
         <div className="kpi-card">
-          <div className="kpi-label">Download Throughput</div>
+          <div className="kpi-label">Idle Peering &amp; Jitter</div>
+          <div className="kpi-value-row">
+            <span className="kpi-value mono">
+              {latestResult?.medianPeeringMs !== null && latestResult?.medianPeeringMs !== undefined
+                ? latestResult.medianPeeringMs
+                : '--'}
+            </span>
+            <span className="kpi-unit">ms med</span>
+          </div>
+          <div className="kpi-sub mono">
+            Jitter: {latestResult?.avgJitterMs ?? '--'} ms · Apple CDN: {activeAppleRtt ?? '--'} ms
+          </div>
+        </div>
+
+        <div className="kpi-card">
+          <div className="kpi-label">Download Speed</div>
           <div className="kpi-value-row">
             <span className="kpi-value mono">
               {latestResult?.downloadMbps !== null && latestResult?.downloadMbps !== undefined
@@ -384,12 +463,12 @@ export function LiveMonitorView({
             <span className="kpi-unit">Mbps</span>
           </div>
           <div className="kpi-sub">
-            {latestResult?.speedProvider ? `Via ${latestResult.speedProvider}` : 'Unthrottled multi-stream edge'}
+            {latestResult?.speedProvider ? `Multi-stream · ${latestResult.speedProvider}` : 'Parallel HTTPS streams'}
           </div>
         </div>
 
         <div className="kpi-card">
-          <div className="kpi-label">Upload Throughput</div>
+          <div className="kpi-label">Upload Speed</div>
           <div className="kpi-value-row">
             <span className="kpi-value mono">
               {latestResult?.uploadMbps !== null && latestResult?.uploadMbps !== undefined
@@ -399,33 +478,52 @@ export function LiveMonitorView({
             <span className="kpi-unit">Mbps</span>
           </div>
           <div className="kpi-sub">
-            {latestResult
-              ? `${latestResult.probes.filter((p) => p.status !== 'failed').length}/${latestResult.probes.length} endpoints healthy`
-              : 'Incompressible HTTPS payload'}
+            Tracked by time of day &amp; worst 5% (p5)
           </div>
         </div>
       </section>
 
-      {/* Multi-Provider Multi-Country Peering Table */}
+      {/* Multi-Provider & Content Peering Matrix */}
       <section className="panel" aria-label="Peering breakdown by provider and country">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Multi-Country Peering Matrix (Direct From Your Browser)</h2>
+            <h2 className="panel-title">Peering &amp; Content Network Matrix (Direct From Your Browser)</h2>
             <p className="panel-subtitle">
-              Warm HTTP/2–HTTP/3 round-trip times, jitter (gigue), and p95 spikes across independent cloud &amp; transit networks.
+              Includes Apple networkQuality, YouTube, Meta, GitHub, Discord, Zoom, Twitch, Spotify, Reddit, BBC, Scaleway, OVH, UK MirrorService, Hetzner &amp; AWS regions.
             </p>
           </div>
-          <span className="badge badge-neutral mono">
-            {probesToDisplay.length} / {2 + selectedTargetIds.length} probes
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="cadence-pills" role="group" aria-label="Filter peering table">
+              {(
+                [
+                  ['all', 'All'],
+                  ['content', 'Apps & Apple'],
+                  ['europe', 'Europe & UK'],
+                  ['global', 'Global & US/APAC'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`cadence-pill ${categoryFilter === key ? 'active' : ''}`}
+                  onClick={() => setCategoryFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="badge badge-neutral mono">
+              {allProbes.length} / {2 + selectedTargetIds.length}
+            </span>
+          </div>
         </div>
 
         {probesToDisplay.length === 0 ? (
           <div className="empty-state">
-            <h3>Ready to probe your ISP&apos;s peering routes</h3>
+            <h3>Ready to benchmark your ISP&apos;s peering, upload &amp; responsiveness</h3>
             <p>
-              Click <strong>Run Peering &amp; Speed Test</strong> above to measure 1.1.1.1 / 8.8.8.8 wired classification,
-              multi-country peering across 7 providers, and unthrottled throughput.
+              Click <strong>Run Full Peering &amp; RPM Test</strong> above to classify Wired vs. Wireless (&lt; 5 ms),
+              probe major content &amp; regional peering networks, and measure Apple-style RPM under load.
             </p>
           </div>
         ) : (
@@ -433,8 +531,8 @@ export function LiveMonitorView({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Target &amp; Country</th>
-                  <th>Provider / Transit</th>
+                  <th>Target &amp; Scope</th>
+                  <th>Provider / ASN</th>
                   <th className="num">Min</th>
                   <th className="num">Median</th>
                   <th className="num">P95</th>
@@ -500,7 +598,7 @@ export function LiveMonitorView({
         {latestResult && latestResult.insights.length > 0 ? (
           <div className="insights-list">
             <div style={{ fontSize: 11.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ink-muted)' }}>
-              Peering Analysis
+              Peering &amp; Responsiveness Analysis
             </div>
             {latestResult.insights.map((msg, idx) => (
               <div key={idx} className="insight-item">

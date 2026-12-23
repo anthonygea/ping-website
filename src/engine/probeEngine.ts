@@ -8,6 +8,7 @@ import type {
   LiveRunProgress,
   PeeringTarget,
   ProbeResult,
+  RpmRating,
   RunMode,
 } from '../types/telemetry';
 
@@ -34,6 +35,11 @@ export interface CompletedMeasurement {
   downloadMbps: number | null;
   uploadMbps: number | null;
   speedProvider: string | null;
+  rpm: number | null;
+  rpmRating: RpmRating | null;
+  loadedRttMedianMs: number | null;
+  loadedRttP95Ms: number | null;
+  appleRttMs: number | null;
   probes: ProbeResult[];
   insights: string[];
 }
@@ -66,7 +72,7 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
-function percentile(sorted: number[], p: number): number {
+export function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
   if (sorted.length === 1) return sorted[0];
   const idx = (sorted.length - 1) * p;
@@ -86,6 +92,13 @@ function calculateJitter(samples: number[]): number {
     totalDiff += Math.abs(samples[i] - samples[i - 1]);
   }
   return round2(totalDiff / (samples.length - 1));
+}
+
+export function rateRpm(rpm: number): RpmRating {
+  // Apple networkQuality responsiveness rating thresholds
+  if (rpm >= 1000) return 'High';
+  if (rpm >= 200) return 'Medium';
+  return 'Low';
 }
 
 function buildProbeUrl(target: PeeringTarget): string {
@@ -116,7 +129,6 @@ async function singleFetchRtt(
       signal: controller.signal,
     });
     const elapsed = performance.now() - start;
-    // Consume/cancel body promptly to keep HTTP/2 keep-alive connection reusable
     try {
       await response.body?.cancel();
     } catch {
@@ -127,6 +139,46 @@ async function singleFetchRtt(
     if (outerSignal?.aborted) {
       throw err;
     }
+    return null;
+  } finally {
+    window.clearTimeout(timeoutId);
+    outerSignal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+async function rawUrlRtt(
+  url: string,
+  cors: boolean,
+  timeoutMs: number,
+  outerSignal?: AbortSignal
+): Promise<number | null> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onOuterAbort = () => controller.abort();
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+
+  const sep = url.includes('?') ? '&' : '?';
+  const fullUrl = `${url}${sep}_t=${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+  const start = performance.now();
+  try {
+    const res = await fetch(fullUrl, {
+      method: 'GET',
+      mode: cors ? 'cors' : 'no-cors',
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      signal: controller.signal,
+    });
+    const elapsed = performance.now() - start;
+    try {
+      await res.body?.cancel();
+    } catch {
+      // Ignore
+    }
+    return round2(elapsed);
+  } catch (err) {
+    if (outerSignal?.aborted) throw err;
     return null;
   } finally {
     window.clearTimeout(timeoutId);
@@ -164,10 +216,9 @@ async function probeTarget(
     };
   }
 
-  // Warm up DNS + TCP + TLS/QUIC keep-alive sockets before timing
   for (let w = 0; w < opts.warmups; w++) {
     await singleFetchRtt(target, opts.timeoutMs, signal);
-    await sleep(60, signal);
+    await sleep(55, signal);
   }
 
   const rtts: number[] = [];
@@ -215,7 +266,6 @@ async function probeTarget(
     };
   }
 
-  // Reset breaker on success
   circuitBreakers.delete(target.id);
 
   const sorted = [...rtts].sort((a, b) => a - b);
@@ -255,7 +305,7 @@ async function measureDownloadStream(
   signal?: AbortSignal
 ): Promise<{ bytes: number; durationMs: number } | null> {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), 15000);
+  const timeoutId = window.setTimeout(() => controller.abort(), 16000);
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -296,11 +346,9 @@ async function measureDownloadStream(
 async function runDownloadTest(
   runMode: RunMode,
   signal?: AbortSignal
-): Promise<{ mbps: number | null; provider: string | null }> {
+): Promise<{ mbps: number | null; provider: string | null; endpointIndex: number }> {
   const nonce = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-  // Prefer Cloudflare's dedicated unthrottled speed edge (high capacity, CORS-enabled),
-  // with automatic fallback to our same-origin Pages Function /api/speed/down.
   const endpoints = [
     {
       provider: 'Cloudflare Speed Edge',
@@ -314,41 +362,55 @@ async function runDownloadTest(
     },
   ];
 
-  for (const ep of endpoints) {
-    // 1. Probe with 1 MB to estimate line speed without over-downloading
+  for (let epIdx = 0; epIdx < endpoints.length; epIdx++) {
+    const ep = endpoints[epIdx];
     const probeBytes = 1 * 1024 * 1024;
     const initial = await measureDownloadStream(ep.buildUrl(probeBytes, 0), signal);
     if (!initial || initial.bytes < 64 * 1024) continue;
 
     const initialMbps = (initial.bytes * 8) / (initial.durationMs * 1000);
 
-    // Scheduled runs stay light (2 MB total) to avoid bandwidth waste or throttling
+    // Scheduled runs stay light (2-4 MB total) so multiple daily tests never trigger throttling
     if (runMode === 'scheduled') {
-      const schedBytes = initialMbps > 40 ? 2 * 1024 * 1024 : 1 * 1024 * 1024;
-      const run = await measureDownloadStream(ep.buildUrl(schedBytes, 1), signal);
-      if (run && run.bytes > 0) {
-        const mbps = (run.bytes * 8) / (run.durationMs * 1000);
-        return { mbps: round2(mbps), provider: ep.provider };
+      const streamBytes = initialMbps > 100 ? 2 * 1024 * 1024 : 1 * 1024 * 1024;
+      const startParallel = performance.now();
+      const results = await Promise.all([
+        measureDownloadStream(ep.buildUrl(streamBytes, 1), signal),
+        measureDownloadStream(ep.buildUrl(streamBytes, 2), signal),
+      ]);
+      const parallelMs = Math.max(1, performance.now() - startParallel);
+      const totalBytes = results.reduce((sum, r) => sum + (r?.bytes ?? 0), 0);
+      if (totalBytes > 0) {
+        return {
+          mbps: round2((totalBytes * 8) / (parallelMs * 1000)),
+          provider: ep.provider,
+          endpointIndex: epIdx,
+        };
       }
-      return { mbps: round2(initialMbps), provider: ep.provider };
+      return { mbps: round2(initialMbps), provider: ep.provider, endpointIndex: epIdx };
     }
 
-    // Manual run: ramp up gracefully for fast fiber connections
+    // Manual run: use parallel streams (4 streams for high-speed FTTH, inspired by benchmark report)
     if (initialMbps < 35) {
       const mid = await measureDownloadStream(ep.buildUrl(2 * 1024 * 1024, 1), signal);
       if (mid && mid.bytes > 0) {
-        return { mbps: round2((mid.bytes * 8) / (mid.durationMs * 1000)), provider: ep.provider };
+        return {
+          mbps: round2((mid.bytes * 8) / (mid.durationMs * 1000)),
+          provider: ep.provider,
+          endpointIndex: epIdx,
+        };
       }
-      return { mbps: round2(initialMbps), provider: ep.provider };
+      return { mbps: round2(initialMbps), provider: ep.provider, endpointIndex: epIdx };
     }
 
-    // Fast broadband / FTTH: 2 parallel 4 MB streams (8 MB total)
-    const streamBytes = initialMbps > 150 ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+    const streamCount = initialMbps > 180 ? 4 : 2;
+    const streamBytes = initialMbps > 180 ? 4 * 1024 * 1024 : 3 * 1024 * 1024;
     const startParallel = performance.now();
-    const results = await Promise.all([
-      measureDownloadStream(ep.buildUrl(streamBytes, 1), signal),
-      measureDownloadStream(ep.buildUrl(streamBytes, 2), signal),
-    ]);
+    const results = await Promise.all(
+      Array.from({ length: streamCount }, (_, idx) =>
+        measureDownloadStream(ep.buildUrl(streamBytes, idx + 1), signal)
+      )
+    );
     const parallelMs = Math.max(1, performance.now() - startParallel);
     const totalBytes = results.reduce((sum, r) => sum + (r?.bytes ?? 0), 0);
 
@@ -356,18 +418,18 @@ async function runDownloadTest(
       return {
         mbps: round2((totalBytes * 8) / (parallelMs * 1000)),
         provider: ep.provider,
+        endpointIndex: epIdx,
       };
     }
 
-    return { mbps: round2(initialMbps), provider: ep.provider };
+    return { mbps: round2(initialMbps), provider: ep.provider, endpointIndex: epIdx };
   }
 
-  return { mbps: null, provider: null };
+  return { mbps: null, provider: null, endpointIndex: 0 };
 }
 
 function createIncompressiblePayload(sizeBytes: number): Uint8Array {
   const buf = new Uint8Array(sizeBytes);
-  // crypto.getRandomValues is limited to 65536 bytes per call
   const chunk = 65536;
   for (let offset = 0; offset < sizeBytes; offset += chunk) {
     const end = Math.min(offset + chunk, sizeBytes);
@@ -376,57 +438,217 @@ function createIncompressiblePayload(sizeBytes: number): Uint8Array {
   return buf;
 }
 
+async function singleUploadStream(
+  url: string,
+  payload: Uint8Array,
+  signal?: AbortSignal
+): Promise<{ bytes: number; durationMs: number } | null> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 16000);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  const start = performance.now();
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      body: payload as unknown as BodyInit,
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    await res.text().catch(() => '');
+    const durationMs = Math.max(1, performance.now() - start);
+    return { bytes: payload.byteLength, durationMs };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  } finally {
+    window.clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 async function runUploadTest(
   runMode: RunMode,
   downloadMbps: number | null,
   signal?: AbortSignal
 ): Promise<number | null> {
-  const sizeBytes =
+  const isFast = (downloadMbps ?? 0) > 120;
+  const perStreamBytes =
     runMode === 'scheduled'
       ? 512 * 1024
-      : downloadMbps && downloadMbps > 100
+      : isFast
         ? 2 * 1024 * 1024
         : 1 * 1024 * 1024;
+  const streamCount = runMode === 'scheduled' ? 1 : isFast ? 2 : 1;
 
-  const payload = createIncompressiblePayload(sizeBytes);
+  const payload = createIncompressiblePayload(perStreamBytes);
   const nonce = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const uploadUrls = [
-    `/api/speed/up?_t=${nonce}`,
-    `https://speed.cloudflare.com/__up?measId=${nonce}`,
+
+  // Prefer Cloudflare's dedicated upload endpoint (supports high-throughput parallel streams),
+  // with fallback to same-origin /api/speed/up
+  const uploadBuilders = [
+    (idx: number) => `https://speed.cloudflare.com/__up?measId=${nonce}_${idx}`,
+    (idx: number) => `/api/speed/up?_t=${nonce}_${idx}`,
   ];
 
-  for (const url of uploadUrls) {
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 15000);
-    const onAbort = () => controller.abort();
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const start = performance.now();
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        body: payload as unknown as BodyInit,
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      if (!res.ok) continue;
-      await res.text().catch(() => '');
-      const durationMs = Math.max(1, performance.now() - start);
-      return round2((sizeBytes * 8) / (durationMs * 1000));
-    } catch (err) {
-      if (signal?.aborted) throw err;
-    } finally {
-      window.clearTimeout(timeoutId);
-      signal?.removeEventListener('abort', onAbort);
+  for (const buildUrl of uploadBuilders) {
+    const startParallel = performance.now();
+    const results = await Promise.all(
+      Array.from({ length: streamCount }, (_, idx) =>
+        singleUploadStream(buildUrl(idx), payload, signal)
+      )
+    );
+    const parallelMs = Math.max(1, performance.now() - startParallel);
+    const totalBytes = results.reduce((sum, r) => sum + (r?.bytes ?? 0), 0);
+    if (totalBytes > 0) {
+      return round2((totalBytes * 8) / (parallelMs * 1000));
     }
   }
 
   return null;
 }
 
+/**
+ * Apple networkQuality-style Responsiveness Under Working Conditions (RPM).
+ *
+ * Generates simultaneous download + upload working load while measuring live
+ * HTTP round-trip times against Apple's networkQuality probe endpoint
+ * (mensura.cdn-apple.com/api/v1/gm/small) and 1.1.1.1.
+ *
+ * RPM = 60,000 / trimmedMeanLoadedRttMs (higher is better; >= 1000 = High).
+ */
+async function runResponsivenessUnderLoad(
+  runMode: RunMode,
+  downloadMbps: number | null,
+  signal?: AbortSignal
+): Promise<{
+  rpm: number | null;
+  rpmRating: RpmRating | null;
+  loadedRttMedianMs: number | null;
+  loadedRttP95Ms: number | null;
+}> {
+  const loadAbort = new AbortController();
+  const onOuterAbort = () => loadAbort.abort();
+  signal?.addEventListener('abort', onOuterAbort, { once: true });
+
+  const loadDurationMs = runMode === 'scheduled' ? 2200 : 3200;
+  const nonce = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const downBytes =
+    runMode === 'scheduled'
+      ? 2 * 1024 * 1024
+      : (downloadMbps ?? 0) > 150
+        ? 6 * 1024 * 1024
+        : 3 * 1024 * 1024;
+  const upPayload = createIncompressiblePayload(runMode === 'scheduled' ? 512 * 1024 : 1536 * 1024);
+
+  let stopLoad = false;
+
+  // Background saturating download worker
+  const runDownloadWorker = async (workerId: number) => {
+    let seq = 0;
+    while (!stopLoad && !loadAbort.signal.aborted) {
+      seq++;
+      const url = `https://speed.cloudflare.com/__down?bytes=${downBytes}&measId=rpm_${nonce}_${workerId}_${seq}`;
+      const ok = await measureDownloadStream(url, loadAbort.signal).catch(() => null);
+      if (!ok) {
+        await measureDownloadStream(
+          `/api/speed/down?bytes=${Math.min(downBytes, 2 * 1024 * 1024)}&_t=rpm_${nonce}_${workerId}_${seq}`,
+          loadAbort.signal
+        ).catch(() => null);
+      }
+      if (seq >= 3) break; // Polite cap per worker
+    }
+  };
+
+  // Background saturating upload worker
+  const runUploadWorker = async () => {
+    let seq = 0;
+    while (!stopLoad && !loadAbort.signal.aborted) {
+      seq++;
+      const ok = await singleUploadStream(
+        `https://speed.cloudflare.com/__up?measId=rpmup_${nonce}_${seq}`,
+        upPayload,
+        loadAbort.signal
+      ).catch(() => null);
+      if (!ok) {
+        await singleUploadStream(
+          `/api/speed/up?_t=rpmup_${nonce}_${seq}`,
+          upPayload,
+          loadAbort.signal
+        ).catch(() => null);
+      }
+      if (seq >= 2) break;
+    }
+  };
+
+  // Kick off concurrent working load
+  const loadWorkers = [
+    runDownloadWorker(1),
+    runDownloadWorker(2),
+    ...(runMode === 'manual' ? [runDownloadWorker(3)] : []),
+    runUploadWorker(),
+  ];
+
+  // Give load streams 350ms to ramp TCP windows into working conditions
+  try {
+    await sleep(350, signal);
+
+    const probeEndpoints: Array<{ url: string; cors: boolean }> = [
+      { url: 'https://mensura.cdn-apple.com/api/v1/gm/small', cors: false },
+      { url: 'https://1.1.1.1/cdn-cgi/trace', cors: false },
+    ];
+
+    const loadedSamples: number[] = [];
+    const deadline = performance.now() + loadDurationMs;
+    let idx = 0;
+
+    while (performance.now() < deadline && loadedSamples.length < 18) {
+      const ep = probeEndpoints[idx % probeEndpoints.length];
+      idx++;
+      const rtt = await rawUrlRtt(ep.url, ep.cors, 3500, signal);
+      if (rtt !== null && rtt > 0) {
+        loadedSamples.push(rtt);
+      }
+      if (performance.now() < deadline) {
+        await sleep(95, signal);
+      }
+    }
+
+    stopLoad = true;
+    loadAbort.abort();
+    await Promise.allSettled(loadWorkers);
+
+    if (loadedSamples.length === 0) {
+      return { rpm: null, rpmRating: null, loadedRttMedianMs: null, loadedRttP95Ms: null };
+    }
+
+    const sorted = [...loadedSamples].sort((a, b) => a - b);
+    const loadedRttMedianMs = round2(percentile(sorted, 0.5));
+    const loadedRttP95Ms = round2(percentile(sorted, 0.95));
+
+    // Apple networkQuality uses a trimmed mean (dropping highest 5% outliers) for RPM
+    const trimEnd = Math.max(1, Math.ceil(sorted.length * 0.95));
+    const trimmed = sorted.slice(0, trimEnd);
+    const trimmedMeanMs = trimmed.reduce((a, b) => a + b, 0) / trimmed.length;
+    const rpm = Math.max(1, Math.round(60000 / Math.max(1, trimmedMeanMs)));
+    const rpmRating = rateRpm(rpm);
+
+    return { rpm, rpmRating, loadedRttMedianMs, loadedRttP95Ms };
+  } finally {
+    stopLoad = true;
+    loadAbort.abort();
+    signal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
 export function scorePeeringQuality(
   probes: ProbeResult[],
-  clientCountryCode = 'FR'
+  clientCountryCode = 'FR',
+  rpm: number | null = null,
+  loadedRttMedianMs: number | null = null,
+  localBaselineMs: number | null = null
 ): { score: number; grade: string; insights: string[] } {
   const continent = getContinentBucket(clientCountryCode);
   const peeringProbes = probes.filter((p) => p.category !== 'baseline');
@@ -456,7 +678,7 @@ export function scorePeeringQuality(
     const ratio = probe.medianMs / Math.max(4, expected);
     totalRatio += ratio;
     ratioCount++;
-    if (ratio > 1.85 && probe.medianMs > 25) {
+    if (ratio > 1.85 && probe.medianMs > 28) {
       slowTargets.push({
         name: probe.targetName,
         medianMs: probe.medianMs,
@@ -467,18 +689,19 @@ export function scorePeeringQuality(
   }
 
   const avgRatio = ratioCount > 0 ? totalRatio / ratioCount : 1;
-  // ratio <= 1.1 -> full 45 pts; ratio >= 2.8 -> 0 pts
-  const latencyScore = Math.max(0, Math.min(45, 45 * (1 - Math.max(0, avgRatio - 1.1) / 1.7)));
+  const latencyScore = Math.max(0, Math.min(45, 45 * (1 - Math.max(0, avgRatio - 1.15) / 1.75)));
 
-  // 2. Jitter / Gigue stability (25 pts)
-  const jitters = okProbes.map((p) => p.jitterMs ?? 0);
-  const avgJitter = jitters.reduce((a, b) => a + b, 0) / jitters.length;
-  const jitterScore = Math.max(0, Math.min(25, 25 * (1 - Math.max(0, avgJitter - 1.5) / 18)));
+  // 2. Jitter / Gigue stability (25 pts) — use median across targets so 1 noisy app doesn't skew score
+  const sortedJitters = okProbes.map((p) => p.jitterMs ?? 0).sort((a, b) => a - b);
+  const medianJitter = percentile(sortedJitters, 0.5);
+  const jitterScore = Math.max(0, Math.min(25, 25 * (1 - Math.max(0, medianJitter - 2.0) / 20)));
 
-  // 3. Tail latency consistency p95 - median (15 pts)
-  const tailSpikes = okProbes.map((p) => Math.max(0, (p.p95Ms ?? p.medianMs ?? 0) - (p.medianMs ?? 0)));
-  const avgTail = tailSpikes.reduce((a, b) => a + b, 0) / tailSpikes.length;
-  const tailScore = Math.max(0, Math.min(15, 15 * (1 - Math.max(0, avgTail - 3) / 30)));
+  // 3. Tail latency consistency p95 - median (15 pts) — median across targets
+  const sortedTails = okProbes
+    .map((p) => Math.max(0, (p.p95Ms ?? p.medianMs ?? 0) - (p.medianMs ?? 0)))
+    .sort((a, b) => a - b);
+  const medianTail = percentile(sortedTails, 0.5);
+  const tailScore = Math.max(0, Math.min(15, 15 * (1 - Math.max(0, medianTail - 4) / 35)));
 
   // 4. Probe reachability & loss (15 pts)
   const avgLoss = activeProbes.reduce((a, p) => a + p.lossPct, 0) / activeProbes.length;
@@ -498,10 +721,10 @@ export function scorePeeringQuality(
               ? 'D'
               : 'F';
 
-  // Detect intra-region peering asymmetry (e.g. France AWS vs Scaleway vs OVH)
+  // Detect intra-region peering asymmetry
   const byCountry = new Map<string, ProbeResult[]>();
   for (const p of okProbes) {
-    if (p.countryCode === 'ANY' || p.countryCode === 'CDN') continue;
+    if (p.countryCode === 'ANY' || p.countryCode === 'CDN' || p.countryCode === 'APP') continue;
     const list = byCountry.get(p.countryCode) ?? [];
     list.push(p);
     byCountry.set(p.countryCode, list);
@@ -523,6 +746,26 @@ export function scorePeeringQuality(
     }
   }
 
+  if (rpm !== null) {
+    const bloatDelta =
+      loadedRttMedianMs !== null && localBaselineMs !== null
+        ? round2(Math.max(0, loadedRttMedianMs - localBaselineMs))
+        : null;
+    if (rpm >= 1000) {
+      insights.push(
+        `High responsiveness under load (${rpm} RPM${bloatDelta !== null ? `, +${bloatDelta} ms bufferbloat` : ''}) — minimal queuing when the line is busy.`
+      );
+    } else if (rpm >= 200) {
+      insights.push(
+        `Moderate responsiveness under load (${rpm} RPM${bloatDelta !== null ? `, +${bloatDelta} ms loaded RTT` : ''}) — mild bufferbloat during saturation.`
+      );
+    } else {
+      insights.push(
+        `Low responsiveness under load (${rpm} RPM${bloatDelta !== null ? `, +${bloatDelta} ms bufferbloat` : ''}) — noticeable queuing delay under heavy download/upload.`
+      );
+    }
+  }
+
   if (slowTargets.length > 0) {
     slowTargets.sort((a, b) => b.ratio - a.ratio);
     const worst = slowTargets[0];
@@ -531,12 +774,12 @@ export function scorePeeringQuality(
     );
   }
 
-  if (avgJitter > 8) {
-    insights.push(`Elevated jitter (gigue) at ${round2(avgJitter)} ms across peering routes.`);
+  if (medianJitter > 8) {
+    insights.push(`Elevated median jitter (gigue) at ${round2(medianJitter)} ms across peering routes.`);
   }
 
   if (insights.length === 0) {
-    insights.push('Consistent, balanced peering across surveyed providers and regions.');
+    insights.push('Consistent, balanced peering across surveyed providers and content networks.');
   }
 
   return { score, grade, insights };
@@ -557,45 +800,55 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
     (t) => t.category !== 'baseline' && (!targetIds || targetIds.includes(t.id))
   );
 
+  // +3 steps when speed & responsiveness under load are enabled (download, upload, RPM under load)
   const totalSteps =
-    baselineTargets.length + peeringTargets.length + (includeSpeedTest ? 2 : 0);
+    baselineTargets.length + peeringTargets.length + (includeSpeedTest ? 3 : 0);
 
   const collectedProbes: ProbeResult[] = [];
   let completedSteps = 0;
 
-  const emit = (partial: Partial<LiveRunProgress>) => {
+  let localBaselineMs: number | null = null;
+  let connectionType: ConnectionType | null = null;
+  let downloadMbps: number | null = null;
+  let uploadMbps: number | null = null;
+  let speedProvider: string | null = null;
+  let rpm: number | null = null;
+  let rpmRating: RpmRating | null = null;
+  let loadedRttMedianMs: number | null = null;
+  let loadedRttP95Ms: number | null = null;
+  let appleRttMs: number | null = null;
+
+  const emit = (phase: LiveRunProgress['phase'], currentLabel: string) => {
     onProgress?.({
-      phase: 'baseline',
-      currentLabel: '',
+      phase,
+      currentLabel,
       completedSteps,
       totalSteps,
-      localBaselineMs: null,
-      connectionType: null,
+      localBaselineMs,
+      connectionType,
       probes: [...collectedProbes],
-      downloadMbps: null,
-      uploadMbps: null,
-      speedProvider: null,
-      ...partial,
+      downloadMbps,
+      uploadMbps,
+      speedProvider,
+      rpm,
+      rpmRating,
+      loadedRttMedianMs,
+      loadedRttP95Ms,
+      appleRttMs,
     });
   };
 
-  // Phase 1: Local Anycast Baseline (1.1.1.1 & 8.8.8.8 -> < 5ms Wired check)
+  // Phase 1: Local Anycast Baseline (1.1.1.1 & 8.8.8.8 -> < 5 ms Wired check)
   for (const target of baselineTargets) {
-    emit({
-      phase: 'baseline',
-      currentLabel: `Checking local service ${target.name} (< ${WIRED_THRESHOLD_MS} ms wired test)...`,
-    });
+    emit('baseline', `Checking local service ${target.name} (< ${WIRED_THRESHOLD_MS} ms wired test)...`);
     const res = await probeTarget(
       target,
-      { warmups: 2, samples: 6, spacingMs: 85, timeoutMs: 3500 },
+      { warmups: 2, samples: 6, spacingMs: 80, timeoutMs: 3500 },
       signal
     );
     collectedProbes.push(res);
     completedSteps++;
-    emit({
-      phase: 'baseline',
-      currentLabel: `${target.name}: ${res.minMs !== null ? `${res.minMs} ms min` : 'timeout'}`,
-    });
+    emit('baseline', `${target.name}: ${res.minMs !== null ? `${res.minMs} ms min` : 'timeout'}`);
   }
 
   const cfProbe = collectedProbes.find((p) => p.targetId === 'cf-1111');
@@ -604,37 +857,27 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
   const ping8888Ms = googleProbe?.minMs ?? null;
 
   const validBaselines = [ping1111Ms, ping8888Ms].filter((v): v is number => v !== null && v > 0);
-  const localBaselineMs =
-    validBaselines.length > 0 ? round2(Math.min(...validBaselines)) : 99.9;
-  const connectionType: ConnectionType =
-    localBaselineMs < WIRED_THRESHOLD_MS ? 'wired' : 'wireless';
+  localBaselineMs = validBaselines.length > 0 ? round2(Math.min(...validBaselines)) : 99.9;
+  connectionType = localBaselineMs < WIRED_THRESHOLD_MS ? 'wired' : 'wireless';
 
-  emit({
-    phase: 'peering',
-    localBaselineMs,
-    connectionType,
-    currentLabel:
-      connectionType === 'wired'
-        ? `Classified as Wired (${localBaselineMs} ms < ${WIRED_THRESHOLD_MS} ms)`
-        : `Classified as Wireless / Non-Wired (${localBaselineMs} ms ≥ ${WIRED_THRESHOLD_MS} ms)`,
-  });
+  emit(
+    'peering',
+    connectionType === 'wired'
+      ? `Classified as Wired (${localBaselineMs} ms < ${WIRED_THRESHOLD_MS} ms)`
+      : `Classified as Wireless / Non-Wired (${localBaselineMs} ms ≥ ${WIRED_THRESHOLD_MS} ms)`
+  );
 
-  // Phase 2: Multi-Country / Multi-Provider Peering Matrix (polite concurrency = 2)
+  // Phase 2: Multi-Country & Content Peering Matrix (polite concurrency = 2)
   const samplesPerTarget = runMode === 'scheduled' ? 4 : 5;
   for (let i = 0; i < peeringTargets.length; i += 2) {
     const batch = peeringTargets.slice(i, i + 2);
-    emit({
-      phase: 'peering',
-      localBaselineMs,
-      connectionType,
-      currentLabel: `Probing peering: ${batch.map((b) => b.name).join(' & ')}...`,
-    });
+    emit('peering', `Probing peering: ${batch.map((b) => b.name).join(' & ')}...`);
 
     const batchResults = await Promise.all(
       batch.map((target) =>
         probeTarget(
           target,
-          { warmups: 1, samples: samplesPerTarget, spacingMs: 115, timeoutMs: 4000 },
+          { warmups: 1, samples: samplesPerTarget, spacingMs: 105, timeoutMs: 4000 },
           signal
         )
       )
@@ -643,51 +886,39 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
     collectedProbes.push(...batchResults);
     completedSteps += batchResults.length;
 
-    emit({
-      phase: 'peering',
-      localBaselineMs,
-      connectionType,
-      currentLabel: `Completed ${batch.map((b) => b.name).join(', ')}`,
-    });
+    const appleProbe = collectedProbes.find((p) => p.targetId === 'apple-mensura');
+    if (appleProbe?.medianMs !== null && appleProbe?.medianMs !== undefined) {
+      appleRttMs = appleProbe.medianMs;
+    }
 
-    // Polite pause between target batches
+    emit('peering', `Completed ${batch.map((b) => b.name).join(', ')}`);
+
     if (i + 2 < peeringTargets.length) {
-      await sleep(140, signal);
+      await sleep(120, signal);
     }
   }
 
-  // Phase 3: Download & Upload Throughput (unthrottled CORS edge)
-  let downloadMbps: number | null = null;
-  let uploadMbps: number | null = null;
-  let speedProvider: string | null = null;
-
+  // Phase 3 & 4: Parallel Download, Parallel Upload, and Apple-Style Responsiveness Under Load (RPM)
   if (includeSpeedTest) {
-    emit({
-      phase: 'speed-down',
-      localBaselineMs,
-      connectionType,
-      currentLabel: 'Measuring unthrottled download speed...',
-    });
-
+    emit('speed-down', 'Measuring multi-stream download speed...');
     const down = await runDownloadTest(runMode, signal);
     downloadMbps = down.mbps;
     speedProvider = down.provider;
     completedSteps++;
 
-    emit({
-      phase: 'speed-up',
-      localBaselineMs,
-      connectionType,
-      downloadMbps,
-      speedProvider,
-      currentLabel: 'Measuring upload throughput...',
-    });
-
+    emit('speed-up', 'Measuring multi-stream upload speed...');
     uploadMbps = await runUploadTest(runMode, downloadMbps, signal);
+    completedSteps++;
+
+    emit('responsiveness', 'Measuring Apple-style responsiveness under load (RPM & bufferbloat)...');
+    const resp = await runResponsivenessUnderLoad(runMode, downloadMbps, signal);
+    rpm = resp.rpm;
+    rpmRating = resp.rpmRating;
+    loadedRttMedianMs = resp.loadedRttMedianMs;
+    loadedRttP95Ms = resp.loadedRttP95Ms;
     completedSteps++;
   }
 
-  // Compute aggregate peering stats
   const peeringOnly = collectedProbes.filter((p) => p.category !== 'baseline' && p.medianMs !== null);
   const statsSet = peeringOnly.length > 0 ? peeringOnly : collectedProbes.filter((p) => p.medianMs !== null);
 
@@ -712,17 +943,15 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
       ? round2(collectedProbes.reduce((sum, p) => sum + p.lossPct, 0) / collectedProbes.length)
       : 0;
 
-  const { score, grade, insights } = scorePeeringQuality(collectedProbes, clientCountryCode);
+  const { score, grade, insights } = scorePeeringQuality(
+    collectedProbes,
+    clientCountryCode,
+    rpm,
+    loadedRttMedianMs,
+    localBaselineMs
+  );
 
-  emit({
-    phase: 'complete',
-    localBaselineMs,
-    connectionType,
-    downloadMbps,
-    uploadMbps,
-    speedProvider,
-    currentLabel: 'Measurement complete.',
-  });
+  emit('complete', 'Measurement complete.');
 
   return {
     localBaselineMs,
@@ -738,6 +967,11 @@ export async function runFullMeasurement(options: ProbeEngineOptions): Promise<C
     downloadMbps,
     uploadMbps,
     speedProvider,
+    rpm,
+    rpmRating,
+    loadedRttMedianMs,
+    loadedRttP95Ms,
+    appleRttMs,
     probes: collectedProbes,
     insights,
   };

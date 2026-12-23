@@ -3,7 +3,7 @@ import { CompareView } from './components/CompareView';
 import { Header, type ActiveTab } from './components/Header';
 import { HistoryView } from './components/HistoryView';
 import { LiveMonitorView } from './components/LiveMonitorView';
-import { PEERING_TARGETS } from './config/targets';
+import { TARGET_PRESETS } from './config/targets';
 import { runFullMeasurement, type CompletedMeasurement } from './engine/probeEngine';
 import {
   MAX_AUTO_RUNS_PER_24H,
@@ -30,9 +30,7 @@ import type {
   TestRunSummary,
 } from './types/telemetry';
 
-const DEFAULT_SELECTED_TARGETS = PEERING_TARGETS.filter((t) => t.category !== 'baseline').map(
-  (t) => t.id
-);
+const DEFAULT_SELECTED_TARGETS = TARGET_PRESETS.all;
 
 const INITIAL_PROGRESS: LiveRunProgress = {
   phase: 'idle',
@@ -45,6 +43,11 @@ const INITIAL_PROGRESS: LiveRunProgress = {
   downloadMbps: null,
   uploadMbps: null,
   speedProvider: null,
+  rpm: null,
+  rpmRating: null,
+  loadedRttMedianMs: null,
+  loadedRttP95Ms: null,
+  appleRttMs: null,
 };
 
 export function App() {
@@ -325,6 +328,7 @@ export function App() {
             lastSavedStatus={lastSavedStatus}
             selectedTargetIds={selectedTargetIds}
             onToggleTarget={handleToggleTarget}
+            onApplyPreset={(ids) => setSelectedTargetIds(ids)}
             includeSpeedManual={includeSpeedManual}
             onToggleIncludeSpeedManual={setIncludeSpeedManual}
             onRunNow={() => void executeRun('manual', includeSpeedManual)}

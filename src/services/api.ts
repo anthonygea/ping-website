@@ -24,7 +24,7 @@ function getLocalFallbackRuns(): TestRunSummary[] {
 function saveLocalFallbackRun(run: TestRunSummary): void {
   try {
     const existing = getLocalFallbackRuns();
-    const updated = [run, ...existing].slice(0, 120);
+    const updated = [run, ...existing].slice(0, 150);
     localStorage.setItem(LOCAL_RUNS_KEY, JSON.stringify(updated));
   } catch {
     // Ignore storage error
@@ -41,7 +41,7 @@ function buildLocalCompare(connectionType: ConnectionType, days: number): Compar
   };
 
   const runs = all.filter((r) => r.connectionType === connectionType);
-  const avg = (nums: (number | null)[]) => {
+  const avg = (nums: (number | null | undefined)[]) => {
     const valid = nums.filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
     if (valid.length === 0) return null;
     return Math.round((valid.reduce((a, b) => a + b, 0) / valid.length) * 100) / 100;
@@ -77,6 +77,10 @@ function buildLocalCompare(connectionType: ConnectionType, days: number): Compar
       avgPeeringScore: avg(list.map((x) => x.peeringScore)),
       avgDownloadMbps: avg(list.map((x) => x.downloadMbps)),
       avgUploadMbps: avg(list.map((x) => x.uploadMbps)),
+      avgRpm: avg(list.map((x) => x.rpm)),
+      avgLoadedRttMs: avg(list.map((x) => x.loadedRttMedianMs)),
+      avgLoadedRttP95Ms: avg(list.map((x) => x.loadedRttP95Ms)),
+      avgAppleRttMs: avg(list.map((x) => x.appleRttMs)),
       avgLossPct: avg(list.map((x) => x.packetLossPct)),
       lastRunAt: latest.createdAt,
     };
@@ -93,6 +97,8 @@ function buildLocalCompare(connectionType: ConnectionType, days: number): Compar
     avgPeeringScore: avg(list.map((x) => x.peeringScore)),
     avgDownloadMbps: avg(list.map((x) => x.downloadMbps)),
     avgUploadMbps: avg(list.map((x) => x.uploadMbps)),
+    avgRpm: avg(list.map((x) => x.rpm)),
+    avgLoadedRttMs: avg(list.map((x) => x.loadedRttMedianMs)),
     avgLossPct: avg(list.map((x) => x.packetLossPct)),
   }));
 
@@ -106,17 +112,63 @@ function buildLocalCompare(connectionType: ConnectionType, days: number): Compar
       avgJitterMs: avg(list.map((x) => x.avgJitterMs)),
       avgPeeringScore: avg(list.map((x) => x.peeringScore)),
       avgDownloadMbps: avg(list.map((x) => x.downloadMbps)),
+      avgUploadMbps: avg(list.map((x) => x.uploadMbps)),
+      avgRpm: avg(list.map((x) => x.rpm)),
+      avgLoadedRttMs: avg(list.map((x) => x.loadedRttMedianMs)),
     }));
 
-  const cellBuckets = new Map<string, { run: TestRunSummary; medians: number[]; mins: number[]; jitters: number[]; losses: number[]; targetName: string; provider: string; targetCountryCode: string; regionLabel: string; targetId: string }>();
+  const timeOfDayRuns = runs.map((r) => ({
+    id: r.id,
+    createdAt: r.createdAt,
+    hourUtc: r.hourUtc,
+    ipHash: r.ipHash,
+    locationLabel: r.locationLabel,
+    ispName: r.ispName,
+    city: r.city,
+    countryCode: r.countryCode,
+    localBaselineMs: r.localBaselineMs,
+    ping1111Ms: r.ping1111Ms,
+    ping8888Ms: r.ping8888Ms,
+    avgPeeringMs: r.avgPeeringMs,
+    avgJitterMs: r.avgJitterMs,
+    packetLossPct: r.packetLossPct,
+    downloadMbps: r.downloadMbps,
+    uploadMbps: r.uploadMbps,
+    rpm: r.rpm ?? null,
+    loadedRttMedianMs: r.loadedRttMedianMs ?? null,
+    loadedRttP95Ms: r.loadedRttP95Ms ?? null,
+    appleRttMs: r.appleRttMs ?? null,
+  }));
+
+  const cellBuckets = new Map<
+    string,
+    {
+      run: TestRunSummary;
+      medians: number[];
+      eveningMedians: number[];
+      mins: number[];
+      p95s: number[];
+      jitters: number[];
+      losses: number[];
+      targetName: string;
+      provider: string;
+      targetCountryCode: string;
+      regionLabel: string;
+      targetId: string;
+    }
+  >();
+
   for (const r of runs) {
+    const isEvening = r.hourUtc >= 18 && r.hourUtc <= 22;
     for (const p of r.probes) {
       if (p.status === 'failed' || p.medianMs === null) continue;
       const key = `${r.ipHash}::${p.targetId}`;
       const existing = cellBuckets.get(key) ?? {
         run: r,
         medians: [],
+        eveningMedians: [],
         mins: [],
+        p95s: [],
         jitters: [],
         losses: [],
         targetId: p.targetId,
@@ -126,7 +178,9 @@ function buildLocalCompare(connectionType: ConnectionType, days: number): Compar
         regionLabel: p.regionLabel,
       };
       existing.medians.push(p.medianMs);
+      if (isEvening) existing.eveningMedians.push(p.medianMs);
       if (p.minMs !== null) existing.mins.push(p.minMs);
+      if (p.p95Ms !== null) existing.p95s.push(p.p95Ms);
       if (p.jitterMs !== null) existing.jitters.push(p.jitterMs);
       existing.losses.push(p.lossPct);
       cellBuckets.set(key, existing);
@@ -147,8 +201,10 @@ function buildLocalCompare(connectionType: ConnectionType, days: number): Compar
     samplesCount: c.medians.length,
     avgMedianMs: avg(c.medians),
     avgMinMs: avg(c.mins),
+    avgP95Ms: avg(c.p95s),
     avgJitterMs: avg(c.jitters),
     avgLossPct: avg(c.losses),
+    eveningMedianMs: avg(c.eveningMedians),
   }));
 
   return {
@@ -159,6 +215,7 @@ function buildLocalCompare(connectionType: ConnectionType, days: number): Compar
     bySource,
     byIsp,
     byHour,
+    timeOfDayRuns,
     peeringMatrix,
   };
 }
@@ -167,11 +224,10 @@ export async function fetchNetworkContext(): Promise<ClientNetworkContext> {
   try {
     const res = await fetch('/api/context', { cache: 'no-store' });
     if (res.ok) {
-      const data = (await res.json()) as ClientNetworkContext;
-      return data;
+      return (await res.json()) as ClientNetworkContext;
     }
   } catch {
-    // Fall back to browser-only local mode if running pure Vite without Wrangler
+    // Fallback
   }
 
   const savedLabel = localStorage.getItem(LOCAL_LABEL_KEY);
@@ -242,6 +298,11 @@ export async function saveTestRun(
         downloadMbps: measurement.downloadMbps,
         uploadMbps: measurement.uploadMbps,
         speedProvider: measurement.speedProvider,
+        rpm: measurement.rpm,
+        rpmRating: measurement.rpmRating,
+        loadedRttMedianMs: measurement.loadedRttMedianMs,
+        loadedRttP95Ms: measurement.loadedRttP95Ms,
+        appleRttMs: measurement.appleRttMs,
         runMode,
         locationLabel: context.locationLabel,
         probes: measurement.probes.map((p) => ({
@@ -309,6 +370,11 @@ export async function saveTestRun(
     downloadMbps: measurement.downloadMbps,
     uploadMbps: measurement.uploadMbps,
     speedProvider: measurement.speedProvider,
+    rpm: measurement.rpm,
+    rpmRating: measurement.rpmRating,
+    loadedRttMedianMs: measurement.loadedRttMedianMs,
+    loadedRttP95Ms: measurement.loadedRttP95Ms,
+    appleRttMs: measurement.appleRttMs,
     runMode,
     probeCount: measurement.probes.length,
     probes: measurement.probes,

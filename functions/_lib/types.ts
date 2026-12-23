@@ -56,6 +56,11 @@ export interface IncomingTestRun {
   downloadMbps: number | null;
   uploadMbps: number | null;
   speedProvider: string | null;
+  rpm?: number | null;
+  rpmRating?: 'High' | 'Medium' | 'Low' | null;
+  loadedRttMedianMs?: number | null;
+  loadedRttP95Ms?: number | null;
+  appleRttMs?: number | null;
   runMode: RunMode;
   locationLabel?: string | null;
   probes: IncomingProbeResult[];

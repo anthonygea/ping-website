@@ -1,192 +1,275 @@
-import type { HourlyTrendRow } from '../types/telemetry';
+import type { TimeOfDayRunPoint } from '../types/telemetry';
 
-interface HourlyPeakChartProps {
-  data: HourlyTrendRow[];
+export const SERIES_COLORS = [
+  '#0f5682', // cobalt
+  '#c25e00', // ochre
+  '#0b6e4f', // emerald
+  '#b42318', // crimson
+  '#475569', // slate
+  '#0284c7', // sky
+  '#92400e', // amber-brown
+  '#15803d', // forest
+];
+
+export interface SeriesMeta {
+  ipHash: string;
+  label: string;
+  color: string;
 }
 
-export function HourlyPeakChart({ data }: HourlyPeakChartProps) {
-  if (data.length === 0) {
+interface TimeOfDayChartProps {
+  title: string;
+  unit: string;
+  runs: TimeOfDayRunPoint[];
+  series: SeriesMeta[];
+  getValue: (run: TimeOfDayRunPoint) => number | null;
+  referenceLine?: { value: number; label: string };
+  emptyHint?: string;
+}
+
+function getLocalDecimalHour(iso: string): number {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 12;
+  return d.getHours() + d.getMinutes() / 60;
+}
+
+function formatClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+export function TimeOfDayChart({
+  title,
+  unit,
+  runs,
+  series,
+  getValue,
+  referenceLine,
+  emptyHint = 'Keep Auto-Monitor active across different hours of the day to plot time-of-day curves.',
+}: TimeOfDayChartProps) {
+  const seriesPoints = series.map((s) => {
+    const pts = runs
+      .filter((r) => r.ipHash === s.ipHash)
+      .map((r) => {
+        const val = getValue(r);
+        if (val === null || !Number.isFinite(val)) return null;
+        return {
+          hour: getLocalDecimalHour(r.createdAt),
+          val,
+          createdAt: r.createdAt,
+          id: r.id,
+        };
+      })
+      .filter((p): p is NonNullable<typeof p> => p !== null)
+      .sort((a, b) => a.hour - b.hour);
+    return { meta: s, points: pts };
+  });
+
+  const allValues = seriesPoints.flatMap((sp) => sp.points.map((p) => p.val));
+  if (allValues.length === 0) {
     return (
-      <div className="empty-state">
-        <h3>No hourly trend data yet</h3>
-        <p>Keep Auto-Monitor active across the day to reveal evening peering congestion (18:00–23:00 UTC).</p>
+      <div className="chart-card">
+        <div className="chart-card-title">{title}</div>
+        <div className="empty-state" style={{ padding: '24px 12px' }}>
+          <p>{emptyHint}</p>
+        </div>
       </div>
     );
   }
 
-  const width = 820;
+  const width = 580;
   const height = 220;
-  const padLeft = 48;
-  const padRight = 22;
+  const padLeft = 52;
+  const padRight = 18;
   const padTop = 20;
-  const padBottom = 34;
+  const padBottom = 32;
   const chartW = width - padLeft - padRight;
   const chartH = height - padTop - padBottom;
 
-  const byHour = new Map(data.map((d) => [d.hourUtc, d]));
-  const hours = Array.from({ length: 24 }, (_, i) => i);
-
-  const maxLatency = Math.max(
-    40,
-    ...data.map((d) => Math.max(d.avgPeeringMs ?? 0, (d.avgJitterMs ?? 0) * 3))
+  const rawMax = Math.max(
+    ...allValues,
+    referenceLine ? referenceLine.value * 1.05 : 0
   );
-  const yMax = Math.ceil(maxLatency / 20) * 20;
+  const step =
+    rawMax <= 20 ? 5 : rawMax <= 100 ? 20 : rawMax <= 500 ? 100 : rawMax <= 1500 ? 250 : 500;
+  const yMax = Math.max(step, Math.ceil((rawMax * 1.1) / step) * step);
 
-  const xForHour = (h: number) => padLeft + (h / 23) * chartW;
-  const yForMs = (ms: number) => padTop + chartH - (Math.min(ms, yMax) / yMax) * chartH;
+  const xForHour = (h: number) => padLeft + (Math.max(0, Math.min(24, h)) / 24) * chartW;
+  const yForVal = (v: number) => padTop + chartH - (Math.min(v, yMax) / yMax) * chartH;
 
-  const points = hours
-    .map((h) => {
-      const row = byHour.get(h);
-      if (!row || row.avgPeeringMs === null) return null;
-      return { h, x: xForHour(h), y: yForMs(row.avgPeeringMs), row };
-    })
-    .filter((p): p is NonNullable<typeof p> => p !== null);
+  // Evening congestion window (19:00 - 23:00 local time)
+  const peakStartX = xForHour(19);
+  const peakEndX = xForHour(23);
 
-  const polylinePoints = points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-
-  // Evening peak congestion band (18:00 - 22:00 UTC / 19:00 - 23:00 CET)
-  const peakStartX = xForHour(18);
-  const peakEndX = xForHour(22);
+  const ticks = [0, 0.25, 0.5, 0.75, 1];
 
   return (
-    <div className="chart-box">
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        style={{ width: '100%', minWidth: 540, height: 'auto', display: 'block' }}
-        role="img"
-        aria-label="24-hour average peering latency and jitter trend"
-      >
-        {/* Evening peak band */}
-        <rect
-          x={peakStartX}
-          y={padTop}
-          width={Math.max(0, peakEndX - peakStartX)}
-          height={chartH}
-          fill="#fcf2e3"
-          opacity="0.7"
-        />
-        <text
-          x={(peakStartX + peakEndX) / 2}
-          y={padTop + 12}
-          textAnchor="middle"
-          fontSize="10"
-          fill="#9a5108"
-          fontFamily="var(--font-sans)"
-          fontWeight="600"
-        >
-          Evening Peak (UTC)
-        </text>
+    <div className="chart-card">
+      <div className="chart-card-header">
+        <div className="chart-card-title">{title}</div>
+        <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+          {allValues.length} samples · local time
+        </span>
+      </div>
 
-        {/* Horizontal gridlines */}
-        {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
-          const val = Math.round(yMax * frac);
-          const y = yForMs(val);
-          return (
-            <g key={frac}>
+      <div className="chart-box">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          style={{ width: '100%', minWidth: 340, height: 'auto', display: 'block' }}
+          role="img"
+          aria-label={title}
+        >
+          {/* Evening peak window shading (19:00 - 23:00) */}
+          <rect
+            x={peakStartX}
+            y={padTop}
+            width={Math.max(0, peakEndX - peakStartX)}
+            height={chartH}
+            fill="#fcf2e3"
+            opacity="0.72"
+          />
+          <text
+            x={(peakStartX + peakEndX) / 2}
+            y={padTop + 11}
+            textAnchor="middle"
+            fontSize="9.5"
+            fill="#9a5108"
+            fontFamily="var(--font-sans)"
+            fontWeight="600"
+          >
+            19–23h peak
+          </text>
+
+          {/* Y gridlines */}
+          {ticks.map((frac) => {
+            const val = Math.round(yMax * frac);
+            const y = yForVal(val);
+            return (
+              <g key={frac}>
+                <line
+                  x1={padLeft}
+                  y1={y}
+                  x2={width - padRight}
+                  y2={y}
+                  stroke="#e2dfd7"
+                  strokeWidth="1"
+                />
+                <text
+                  x={padLeft - 7}
+                  y={y + 3.5}
+                  textAnchor="end"
+                  fontSize="10"
+                  fill="#707c8a"
+                  fontFamily="var(--font-mono)"
+                >
+                  {val}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Vertical hour guides */}
+          {[0, 4, 8, 12, 16, 20, 24].map((h) => {
+            const x = xForHour(h);
+            return (
+              <g key={h}>
+                <line
+                  x1={x}
+                  y1={padTop}
+                  x2={x}
+                  y2={padTop + chartH}
+                  stroke="#efede7"
+                  strokeWidth="1"
+                />
+                <text
+                  x={x}
+                  y={height - 9}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill="#707c8a"
+                  fontFamily="var(--font-mono)"
+                >
+                  {String(h).padStart(2, '0')}:00
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Optional dashed reference line (e.g. 1000 RPM High or 1000 Mbps) */}
+          {referenceLine && referenceLine.value <= yMax ? (
+            <g>
               <line
                 x1={padLeft}
-                y1={y}
+                y1={yForVal(referenceLine.value)}
                 x2={width - padRight}
-                y2={y}
-                stroke="#e2dfd7"
-                strokeWidth="1"
+                y2={yForVal(referenceLine.value)}
+                stroke="#707c8a"
+                strokeWidth="1.2"
+                strokeDasharray="4 4"
               />
               <text
-                x={padLeft - 8}
-                y={y + 3.5}
-                textAnchor="end"
-                fontSize="10.5"
-                fill="#707c8a"
+                x={padLeft + 6}
+                y={yForVal(referenceLine.value) - 4}
+                fontSize="9.5"
+                fill="#505a66"
                 fontFamily="var(--font-mono)"
               >
-                {val}ms
+                {referenceLine.label}
               </text>
             </g>
-          );
-        })}
+          ) : null}
 
-        {/* Jitter bars */}
-        {points.map((p) => {
-          const jitter = p.row.avgJitterMs ?? 0;
-          const barHeight = Math.max(2, (Math.min(jitter, yMax) / yMax) * chartH);
-          return (
-            <rect
-              key={`j-${p.h}`}
-              x={p.x - 6}
-              y={padTop + chartH - barHeight}
-              width={12}
-              height={barHeight}
-              rx={2}
-              fill="#b7d6ea"
-              opacity="0.8"
-            >
-              <title>
-                {String(p.h).padStart(2, '0')}:00 UTC — Avg Jitter: {jitter} ms ({p.row.runCount} runs)
-              </title>
-            </rect>
-          );
-        })}
-
-        {/* Latency line */}
-        {points.length >= 2 ? (
-          <polyline
-            fill="none"
-            stroke="#0f5682"
-            strokeWidth="2.4"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-            points={polylinePoints}
-          />
-        ) : null}
-
-        {/* Data points */}
-        {points.map((p) => (
-          <circle
-            key={`pt-${p.h}`}
-            cx={p.x}
-            cy={p.y}
-            r={4.2}
-            fill="#ffffff"
-            stroke="#0f5682"
-            strokeWidth="2.2"
-          >
-            <title>
-              {String(p.h).padStart(2, '0')}:00 UTC — Avg Peering: {p.row.avgPeeringMs} ms · Jitter:{' '}
-              {p.row.avgJitterMs ?? 0} ms · Runs: {p.row.runCount}
-            </title>
-          </circle>
-        ))}
-
-        {/* X axis hour labels */}
-        {[0, 3, 6, 9, 12, 15, 18, 21, 23].map((h) => (
+          {/* Unit label */}
           <text
-            key={`h-${h}`}
-            x={xForHour(h)}
-            y={height - 10}
+            x={12}
+            y={padTop + chartH / 2}
+            transform={`rotate(-90 12 ${padTop + chartH / 2})`}
             textAnchor="middle"
-            fontSize="10.5"
+            fontSize="10"
             fill="#707c8a"
             fontFamily="var(--font-mono)"
           >
-            {String(h).padStart(2, '0')}h
+            {unit}
           </text>
-        ))}
-      </svg>
 
-      <div className="chart-legend" style={{ marginTop: 10 }}>
-        <span>
-          <span className="legend-swatch" style={{ background: '#0f5682' }} />
-          Avg Peering Median RTT (ms)
-        </span>
-        <span>
-          <span className="legend-swatch" style={{ background: '#b7d6ea' }} />
-          Avg Jitter / Gigue (ms)
-        </span>
-        <span>
-          <span className="legend-swatch" style={{ background: '#fcf2e3', border: '1px solid #efd8b4' }} />
-          Evening Peak Window (18:00–22:00 UTC)
-        </span>
+          {/* Series polylines & dots */}
+          {seriesPoints.map(({ meta, points }) => {
+            if (points.length === 0) return null;
+            const polyline = points
+              .map((p) => `${xForHour(p.hour).toFixed(1)},${yForVal(p.val).toFixed(1)}`)
+              .join(' ');
+            return (
+              <g key={meta.ipHash}>
+                {points.length >= 2 ? (
+                  <polyline
+                    fill="none"
+                    stroke={meta.color}
+                    strokeWidth="2.1"
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                    points={polyline}
+                  />
+                ) : null}
+                {points.map((p) => (
+                  <circle
+                    key={p.id}
+                    cx={xForHour(p.hour)}
+                    cy={yForVal(p.val)}
+                    r={3.8}
+                    fill="#ffffff"
+                    stroke={meta.color}
+                    strokeWidth="2.1"
+                  >
+                    <title>
+                      {meta.label} · {formatClock(p.createdAt)} — {p.val} {unit}
+                    </title>
+                  </circle>
+                ))}
+              </g>
+            );
+          })}
+        </svg>
       </div>
     </div>
   );

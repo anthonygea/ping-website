@@ -64,6 +64,11 @@ export function HistoryView({
       'peering_grade',
       'download_mbps',
       'upload_mbps',
+      'rpm',
+      'rpm_rating',
+      'loaded_rtt_median_ms',
+      'loaded_rtt_p95_ms',
+      'apple_rtt_ms',
       'run_mode',
     ];
     const rows = runs.map((r) =>
@@ -89,6 +94,11 @@ export function HistoryView({
         r.peeringGrade,
         r.downloadMbps ?? '',
         r.uploadMbps ?? '',
+        r.rpm ?? '',
+        r.rpmRating ?? '',
+        r.loadedRttMedianMs ?? '',
+        r.loadedRttP95Ms ?? '',
+        r.appleRttMs ?? '',
         r.runMode,
       ]
         .map((v) => `"${String(v).replace(/"/g, '""')}"`)
@@ -115,7 +125,7 @@ export function HistoryView({
         <div>
           <h2 className="panel-title">Recorded Measurement History</h2>
           <p className="panel-subtitle">
-            Click any row to inspect the full multi-provider, multi-country peering breakdown for that test run.
+            Click any row to inspect the full multi-provider peering, Apple RPM, and loaded RTT breakdown.
           </p>
         </div>
 
@@ -173,9 +183,9 @@ export function HistoryView({
                 <th>Timestamp</th>
                 <th>Link Split</th>
                 <th>Location &amp; ISP</th>
-                <th className="num">Local Base</th>
-                <th className="num">Peering Avg</th>
-                <th className="num">Jitter</th>
+                <th className="num">Base</th>
+                <th className="num">Peering</th>
+                <th className="num">RPM</th>
                 <th className="num">Score</th>
                 <th className="num">Down / Up</th>
                 <th>Mode</th>
@@ -206,10 +216,20 @@ export function HistoryView({
                         </div>
                       </td>
                       <td className="num mono">{run.localBaselineMs} ms</td>
-                      <td className="num mono" style={{ fontWeight: 600 }}>
+                      <td className="num mono">
                         {run.avgPeeringMs ?? '--'} ms
+                        <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                          ±{run.avgJitterMs ?? '--'} ms
+                        </div>
                       </td>
-                      <td className="num mono">{run.avgJitterMs ?? '--'} ms</td>
+                      <td className="num mono" style={{ fontWeight: 600 }}>
+                        {run.rpm !== null && run.rpm !== undefined ? `${run.rpm}` : '--'}
+                        {run.loadedRttMedianMs !== null && run.loadedRttMedianMs !== undefined ? (
+                          <div style={{ fontSize: 11, color: 'var(--ink-muted)', fontWeight: 400 }}>
+                            {run.loadedRttMedianMs} ms load
+                          </div>
+                        ) : null}
+                      </td>
                       <td className="num mono" style={{ fontWeight: 700 }}>
                         {run.peeringScore} ({run.peeringGrade})
                       </td>
@@ -226,7 +246,8 @@ export function HistoryView({
                       <tr>
                         <td colSpan={9} style={{ background: 'var(--bg-subtle)', padding: '14px 16px' }}>
                           <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8, color: 'var(--ink-secondary)' }}>
-                            Per-Target Peering Breakdown ({run.probes.length} endpoints · Source {run.ipHash})
+                            Per-Target Breakdown ({run.probes.length} endpoints · Source {run.ipHash}
+                            {run.rpm ? ` · Apple RPM ${run.rpm} (${run.rpmRating ?? ''}), Loaded RTT ${run.loadedRttMedianMs ?? '--'}/${run.loadedRttP95Ms ?? '--'} ms` : ''})
                           </div>
                           <div className="table-scroll">
                             <table className="data-table">

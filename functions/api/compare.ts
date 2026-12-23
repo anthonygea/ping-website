@@ -7,10 +7,12 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     return jsonResponse({
       storageMode: 'unconfigured',
       connectionType: 'wired',
+      days: 30,
       splitCounts: { wired: 0, wireless: 0 },
       bySource: [],
       byIsp: [],
       byHour: [],
+      timeOfDayRuns: [],
       peeringMatrix: [],
     });
   }
@@ -24,7 +26,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   const days = Math.min(365, Math.max(1, Number.isFinite(daysRaw) ? Math.trunc(daysRaw) : 30));
   const sinceIso = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 
-  // Total counts per split so UI can display wired vs wireless sample counts clearly
+  // Total counts per split so UI displays wired vs wireless sample counts clearly
   const splitRows = await env.DB.prepare(
     `SELECT connection_type, COUNT(*) AS cnt
      FROM test_runs
@@ -40,7 +42,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     if (row.connection_type === 'wireless') splitCounts.wireless = Number(row.cnt);
   }
 
-  // 1. Comparison grouped by IP source (allows comparing different locations/lines)
+  // 1. Comparison grouped by IP source (includes RPM, loaded RTT, and Apple RTT)
   const bySourceRows = await env.DB.prepare(
     `SELECT
        ip_hash AS ipHash,
@@ -60,6 +62,10 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
        ROUND(AVG(peering_score), 1) AS avgPeeringScore,
        ROUND(AVG(download_mbps), 1) AS avgDownloadMbps,
        ROUND(AVG(upload_mbps), 1) AS avgUploadMbps,
+       ROUND(AVG(rpm), 0) AS avgRpm,
+       ROUND(AVG(loaded_rtt_median_ms), 2) AS avgLoadedRttMs,
+       ROUND(AVG(loaded_rtt_p95_ms), 2) AS avgLoadedRttP95Ms,
+       ROUND(AVG(apple_rtt_ms), 2) AS avgAppleRttMs,
        ROUND(AVG(packet_loss_pct), 2) AS avgLossPct,
        MAX(created_at) AS lastRunAt
      FROM test_runs
@@ -84,6 +90,8 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
        ROUND(AVG(peering_score), 1) AS avgPeeringScore,
        ROUND(AVG(download_mbps), 1) AS avgDownloadMbps,
        ROUND(AVG(upload_mbps), 1) AS avgUploadMbps,
+       ROUND(AVG(rpm), 0) AS avgRpm,
+       ROUND(AVG(loaded_rtt_median_ms), 2) AS avgLoadedRttMs,
        ROUND(AVG(packet_loss_pct), 2) AS avgLossPct
      FROM test_runs
      WHERE connection_type = ? AND created_at >= ?
@@ -94,7 +102,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     .bind(connectionType, sinceIso)
     .all();
 
-  // 3. 24-hour UTC trend (exposes evening peering congestion / peak hours)
+  // 3. 24-hour UTC aggregated trend (latency, jitter, download, upload, RPM)
   const byHourRows = await env.DB.prepare(
     `SELECT
        hour_utc AS hourUtc,
@@ -103,7 +111,10 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
        ROUND(AVG(avg_peering_ms), 2) AS avgPeeringMs,
        ROUND(AVG(avg_jitter_ms), 2) AS avgJitterMs,
        ROUND(AVG(peering_score), 1) AS avgPeeringScore,
-       ROUND(AVG(download_mbps), 1) AS avgDownloadMbps
+       ROUND(AVG(download_mbps), 1) AS avgDownloadMbps,
+       ROUND(AVG(upload_mbps), 1) AS avgUploadMbps,
+       ROUND(AVG(rpm), 0) AS avgRpm,
+       ROUND(AVG(loaded_rtt_median_ms), 2) AS avgLoadedRttMs
      FROM test_runs
      WHERE connection_type = ? AND created_at >= ?
      GROUP BY hour_utc
@@ -112,7 +123,39 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     .bind(connectionType, sinceIso)
     .all();
 
-  // 4. Per-IP-Source x Target Provider Peering Matrix
+  // 4. Individual time-of-day data points per IP source (for multi-line comparison charts,
+  //    p5/median percentiles, and all-day vs 19-23h evening congestion breakdown)
+  const timeOfDayRows = await env.DB.prepare(
+    `SELECT
+       id,
+       created_at AS createdAt,
+       hour_utc AS hourUtc,
+       ip_hash AS ipHash,
+       location_label AS locationLabel,
+       isp_name AS ispName,
+       city,
+       country_code AS countryCode,
+       local_baseline_ms AS localBaselineMs,
+       ping_1111_ms AS ping1111Ms,
+       ping_8888_ms AS ping8888Ms,
+       avg_peering_ms AS avgPeeringMs,
+       avg_jitter_ms AS avgJitterMs,
+       packet_loss_pct AS packetLossPct,
+       download_mbps AS downloadMbps,
+       upload_mbps AS uploadMbps,
+       rpm,
+       loaded_rtt_median_ms AS loadedRttMedianMs,
+       loaded_rtt_p95_ms AS loadedRttP95Ms,
+       apple_rtt_ms AS appleRttMs
+     FROM test_runs
+     WHERE connection_type = ? AND created_at >= ?
+     ORDER BY created_at DESC
+     LIMIT 600`
+  )
+    .bind(connectionType, sinceIso)
+    .all();
+
+  // 5. Per-IP-Source x Target Provider Peering Matrix (all-day + 19-23h UTC evening peak)
   const matrixRows = await env.DB.prepare(
     `SELECT
        r.ip_hash AS ipHash,
@@ -128,8 +171,10 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
        COUNT(*) AS samplesCount,
        ROUND(AVG(p.median_ms), 2) AS avgMedianMs,
        ROUND(AVG(p.min_ms), 2) AS avgMinMs,
+       ROUND(AVG(p.p95_ms), 2) AS avgP95Ms,
        ROUND(AVG(p.jitter_ms), 2) AS avgJitterMs,
-       ROUND(AVG(p.loss_pct), 2) AS avgLossPct
+       ROUND(AVG(p.loss_pct), 2) AS avgLossPct,
+       ROUND(AVG(CASE WHEN r.hour_utc >= 18 AND r.hour_utc <= 22 THEN p.median_ms END), 2) AS eveningMedianMs
      FROM probe_results p
      INNER JOIN test_runs r ON r.id = p.run_id
      WHERE r.connection_type = ? AND r.created_at >= ? AND p.status != 'failed'
@@ -147,6 +192,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     bySource: bySourceRows.results ?? [],
     byIsp: byIspRows.results ?? [],
     byHour: byHourRows.results ?? [],
+    timeOfDayRuns: timeOfDayRows.results ?? [],
     peeringMatrix: matrixRows.results ?? [],
   });
 };

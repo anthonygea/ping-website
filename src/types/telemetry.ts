@@ -1,6 +1,7 @@
 export type ConnectionType = 'wired' | 'wireless';
 export type RunMode = 'manual' | 'scheduled';
-export type TargetCategory = 'baseline' | 'europe' | 'cdn' | 'americas' | 'apac';
+export type TargetCategory = 'baseline' | 'content' | 'europe' | 'cdn' | 'americas' | 'apac';
+export type RpmRating = 'High' | 'Medium' | 'Low';
 
 export interface PeeringTarget {
   id: string;
@@ -88,6 +89,11 @@ export interface TestRunSummary {
   downloadMbps: number | null;
   uploadMbps: number | null;
   speedProvider: string | null;
+  rpm: number | null;
+  rpmRating: RpmRating | null;
+  loadedRttMedianMs: number | null;
+  loadedRttP95Ms: number | null;
+  appleRttMs: number | null;
   runMode: RunMode;
   probeCount: number;
   probes: ProbeResult[];
@@ -111,6 +117,10 @@ export interface SourceComparisonRow {
   avgPeeringScore: number | null;
   avgDownloadMbps: number | null;
   avgUploadMbps: number | null;
+  avgRpm: number | null;
+  avgLoadedRttMs: number | null;
+  avgLoadedRttP95Ms: number | null;
+  avgAppleRttMs: number | null;
   avgLossPct: number | null;
   lastRunAt: string;
 }
@@ -126,6 +136,8 @@ export interface IspComparisonRow {
   avgPeeringScore: number | null;
   avgDownloadMbps: number | null;
   avgUploadMbps: number | null;
+  avgRpm: number | null;
+  avgLoadedRttMs: number | null;
   avgLossPct: number | null;
 }
 
@@ -137,6 +149,32 @@ export interface HourlyTrendRow {
   avgJitterMs: number | null;
   avgPeeringScore: number | null;
   avgDownloadMbps: number | null;
+  avgUploadMbps: number | null;
+  avgRpm: number | null;
+  avgLoadedRttMs: number | null;
+}
+
+export interface TimeOfDayRunPoint {
+  id: string;
+  createdAt: string;
+  hourUtc: number;
+  ipHash: string;
+  locationLabel: string | null;
+  ispName: string;
+  city: string;
+  countryCode: string;
+  localBaselineMs: number;
+  ping1111Ms: number | null;
+  ping8888Ms: number | null;
+  avgPeeringMs: number | null;
+  avgJitterMs: number | null;
+  packetLossPct: number;
+  downloadMbps: number | null;
+  uploadMbps: number | null;
+  rpm: number | null;
+  loadedRttMedianMs: number | null;
+  loadedRttP95Ms: number | null;
+  appleRttMs: number | null;
 }
 
 export interface PeeringMatrixCell {
@@ -153,8 +191,10 @@ export interface PeeringMatrixCell {
   samplesCount: number;
   avgMedianMs: number | null;
   avgMinMs: number | null;
+  avgP95Ms?: number | null;
   avgJitterMs: number | null;
   avgLossPct: number | null;
+  eveningMedianMs?: number | null;
 }
 
 export interface ComparePayload {
@@ -168,11 +208,21 @@ export interface ComparePayload {
   bySource: SourceComparisonRow[];
   byIsp: IspComparisonRow[];
   byHour: HourlyTrendRow[];
+  timeOfDayRuns: TimeOfDayRunPoint[];
   peeringMatrix: PeeringMatrixCell[];
 }
 
 export interface LiveRunProgress {
-  phase: 'idle' | 'baseline' | 'peering' | 'speed-down' | 'speed-up' | 'saving' | 'complete' | 'error';
+  phase:
+    | 'idle'
+    | 'baseline'
+    | 'peering'
+    | 'speed-down'
+    | 'speed-up'
+    | 'responsiveness'
+    | 'saving'
+    | 'complete'
+    | 'error';
   currentLabel: string;
   completedSteps: number;
   totalSteps: number;
@@ -182,6 +232,11 @@ export interface LiveRunProgress {
   downloadMbps: number | null;
   uploadMbps: number | null;
   speedProvider: string | null;
+  rpm: number | null;
+  rpmRating: RpmRating | null;
+  loadedRttMedianMs: number | null;
+  loadedRttP95Ms: number | null;
+  appleRttMs: number | null;
   errorMessage?: string;
 }
 

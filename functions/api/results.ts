@@ -123,6 +123,11 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     downloadMbps: r.download_mbps,
     uploadMbps: r.upload_mbps,
     speedProvider: r.speed_provider,
+    rpm: r.rpm ?? null,
+    rpmRating: r.rpm_rating ?? null,
+    loadedRttMedianMs: r.loaded_rtt_median_ms ?? null,
+    loadedRttP95Ms: r.loaded_rtt_p95_ms ?? null,
+    appleRttMs: r.apple_rtt_ms ?? null,
     runMode: r.run_mode,
     probeCount: r.probe_count,
     probes: probesByRun.get(String(r.id)) ?? [],
@@ -221,6 +226,19 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   const peeringGrade = sanitizeString(payload.peeringGrade, 'N/A', 4);
   const runMode = payload.runMode === 'scheduled' ? 'scheduled' : 'manual';
 
+  const rpmVal = clampNumber(payload.rpm, 0, 100000);
+  const rpm = rpmVal !== null ? Math.round(rpmVal) : null;
+  const rpmRating =
+    payload.rpmRating === 'High' || payload.rpmRating === 'Medium' || payload.rpmRating === 'Low'
+      ? payload.rpmRating
+      : rpm !== null
+        ? rpm >= 1000
+          ? 'High'
+          : rpm >= 200
+            ? 'Medium'
+            : 'Low'
+        : null;
+
   const statements: D1PreparedStatement[] = [
     env.DB.prepare(
       `INSERT INTO test_runs (
@@ -229,8 +247,9 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
         connection_type, local_baseline_ms, ping_1111_ms, ping_8888_ms,
         avg_peering_ms, median_peering_ms, avg_jitter_ms, packet_loss_pct,
         peering_score, peering_grade, download_mbps, upload_mbps,
-        speed_provider, run_mode, probe_count
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        speed_provider, rpm, rpm_rating, loaded_rtt_median_ms,
+        loaded_rtt_p95_ms, apple_rtt_ms, run_mode, probe_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       runId,
       createdAt,
@@ -258,6 +277,11 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       clampNumber(payload.downloadMbps, 0, 100000),
       clampNumber(payload.uploadMbps, 0, 100000),
       payload.speedProvider ? sanitizeString(payload.speedProvider, 'Edge', 48) : null,
+      rpm,
+      rpmRating,
+      clampNumber(payload.loadedRttMedianMs, 0, 10000),
+      clampNumber(payload.loadedRttP95Ms, 0, 10000),
+      clampNumber(payload.appleRttMs, 0, 10000),
       runMode,
       probes.length
     ),
